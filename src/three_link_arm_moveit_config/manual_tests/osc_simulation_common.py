@@ -5,6 +5,7 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import osc_qp_common as qp
 from three_link_arm_kinematics.operational_space_controller import (OperationalSpaceController,)
 from three_link_arm_kinematics.operational_space_dynamics import (OperationalSpaceDynamics,)
 DT_SIM = 0.001
@@ -14,7 +15,7 @@ TORQUE_LIMIT = np.array([10.0, 10.0, 10.0])
 K_P0 = np.eye(3) * 1.0
 K_D0 = np.eye(3) * 0.5
 LAMBDA_EIGENVALUE_CAP = 100.0
-MODES = ("A_strict", "B_all_damped", "C_split")
+MODES = ("A_strict", "B_all_damped", "C_split","D_qp",)
 
 def load_reference(filename):
   """
@@ -107,6 +108,31 @@ def sample_reference(time_now, ref):
     interp(dq),
     interp(ddq),
   )
+
+
+def sample_posture_reference( time_now, ref, qd, dqd, ddqd, q_safe, transition_seconds=1.5 ):
+  """平滑调整零空间姿态目标，不改变末端任务参考。"""
+  if q_safe is None:
+    return qd, dqd, ddqd
+
+  t_end = float(ref["t"][-1])
+  t_start = t_end - transition_seconds
+  u = np.clip((time_now - t_start) / transition_seconds, 0.0, 1.0)
+
+  # 五次多项式：过渡首尾速度和加速度均为零
+  s = 10*u**3 - 15*u**4 + 6*u**5
+  ds = (30*u**2 - 60*u**3 + 30*u**4) / transition_seconds
+  dds = (60*u - 180*u**2 + 120*u**3) / transition_seconds**2
+
+  # 姿态调整量相对于轨迹末端关节目标
+  delta = np.asarray(q_safe, dtype=float) - ref["q"][-1]
+
+  q0d = qd + s * delta
+  dq0d = dqd + ds * delta
+  ddq0d = ddqd + dds * delta
+
+  return q0d, dq0d, ddq0d
+
 
 def calculate_torque(mode,q,dq,qd,dqd,ddqd,xdd_cmd,J,osc, controller,):
   """
@@ -479,12 +505,12 @@ def write_comparison(out, results):
     # 关闭当前图片，释放内存
     plt.close(fig)
 
-def run_case(mode, ref, delay_ms=0):
+def run_case(mode, ref, delay_ms=0, torque_limit=10.0, posture_hold_q=None, posture_transition_s=1.5,):
   """
   在同一个理想动力学模型上执行一组闭环实验。
 
   输入：
-    mode      ：A_strict / B_all_damped / C_split
+    mode      : A_strict / B_all_damped / C_split
     ref       ：与原 A/B/C 测试相同的 MoveIt 参考轨迹
     delay_ms  ：力矩命令生效延迟（必须是控制周期整数倍）
 
@@ -492,10 +518,22 @@ def run_case(mode, ref, delay_ms=0):
     与原 A/B/C 程序相同的结果字典，并附加命令年龄记录。
   """
 
+  if posture_transition_s <= 0:
+    raise ValueError("姿态过渡时间必须大于0")
+  
+  if posture_hold_q is not None:
+    posture_hold_q = np.asarray(posture_hold_q, dtype=float)
+    if posture_hold_q.shape != (3,) or not np.all(np.isfinite(posture_hold_q)):
+      raise ValueError("姿态目标必须是三个有限关节角")
+
   #  复用原控制周期、物理积分周期和安全参数
   dt_sim = DT_SIM
   dt_ctrl = DT_CTRL
-  torque_limit = TORQUE_LIMIT
+  # torque_limit = TORQUE_LIMIT
+  # 各关节使用相同的对称力矩限制
+  # 例如 torque_limit=10.0
+  # 得到 [10.0, 10.0, 10.0]
+  torque_limit = np.full(3, float(torque_limit),dtype=float,)
 
   steps_per_control = round(dt_ctrl / dt_sim)
   delay_control_cycles = round((delay_ms / 1000.0) / dt_ctrl)
@@ -523,7 +561,6 @@ def run_case(mode, ref, delay_ms=0):
   tau_applied = np.zeros(3)
   applied_source_time = 0.0
   pending = deque()
-
   stop_time = float(ref["t"][-1] + HOLD_SECONDS)
   n_steps = int(np.ceil(stop_time / dt_sim))
 
@@ -532,7 +569,7 @@ def run_case(mode, ref, delay_ms=0):
     "time", "q", "q_d", "e_q", "x", "x_d", "e_x",
     "tau", "tau_raw", "sigma_actual", "epsilon",
     "lambda_max", "lambda_max_regularized", "posture_accel_leak",
-    "tau_computed", "command_age_ms",
+    "tau_computed", "command_age_ms","qp_strategy","qp_accel_error",
   )
   history = {key: [] for key in fields}
   saturated_steps = 0
@@ -550,8 +587,15 @@ def run_case(mode, ref, delay_ms=0):
         while pending and pending[0][0] <= step:
           _, applied_source_time, tau_applied = pending.popleft()
 
-        #  从同一份 MoveIt 文件获取期望轨迹
+        # 获取MoveIt原始参考轨迹
         qd, dqd, ddqd = sample_reference(time_now, ref)
+        # 主任务参考保持不变
+        # 只有D_qp实验模式使用新的零空间姿态目标
+        q0d, dq0d, ddq0d = sample_posture_reference(
+        time_now, ref, qd, dqd, ddqd,
+        posture_hold_q if mode == "D_qp" else None,
+        posture_transition_s,)
+
         Jd = controller.kinematics.jacobian(qd)
         xd = controller.kinematics.forward_kinematics(qd)
         dxd = Jd @ dqd
@@ -570,33 +614,61 @@ def run_case(mode, ref, delay_ms=0):
           or np.linalg.norm(q - qd) > 1.0
         ):
           raise RuntimeError(
-            f"安全检查失败：sigma={sigma:.6g}, q={q}, dq={dq}, "
+            f"安全检查失败: sigma={sigma:.6g}, q={q}, dq={dq}, "
             f"关节误差范数={np.linalg.norm(q-qd):.6f}"
           )
 
         #  计算 OSC 主任务加速度命令
-        task_cmd = controller.calculate_task_acceleration_command(
-          q, dq, xd, dxd, ddxd
-        )
+        task_cmd = controller.calculate_task_acceleration_command(q, dq, xd, dxd, ddxd)
+
+        # D_qp方案先使用A_strict作为基础控制方案
+        base_mode = "A_strict" if mode == "D_qp" else mode
 
         #  完全复用已验证的 A/B/C 力矩计算和正则化逻辑
         tau_raw, epsilon, alpha_min, accel_leak = calculate_torque(
-          mode,
+          base_mode,
           q,
           dq,
-          qd,
-          dqd,
-          ddqd,
+          q0d,
+          dq0d,
+          ddq0d,
           task_cmd["x_ddot_command"],
           J,
           osc,
           controller,
         )
 
-        #  限幅依然作用于控制器算出的命令
+        
+        # 记录参考力矩是否超出允许范围
         if np.any(np.abs(tau_raw) > torque_limit):
           saturated_steps += 1
-        tau_computed = np.clip(tau_raw, -torque_limit, torque_limit)
+
+        # QP模式：使用完整动力学计算加速度等式
+        if mode == "D_qp":
+          M_qp = osc.dynamics.calculate_mass_matrix(q)
+          V_qp = osc.dynamics.calculate_velocity_term(q, dq)
+          G_qp = osc.dynamics.calculate_gravity(q)
+          h_qp = V_qp + G_qp
+          Jdot_qp = controller.kinematics.jacobian_dot(q, dq)
+          D_qp = J @ np.linalg.solve( M_qp, np.eye(3),)
+
+          b_qp = ( task_cmd["x_ddot_command"] - Jdot_qp @ dq + D_qp @ h_qp)
+
+          tau_computed, qp_strategy, qp_error = (
+            qp.solve_total_torque_step(
+              D_qp,
+              b_qp,
+              tau_raw,
+              torque_limit,
+            )
+          )
+
+        # 原始A/B/C模式保持原有限幅方式
+        else:
+          tau_computed = np.clip( tau_raw, -torque_limit, torque_limit,)
+          qp_strategy = "none"
+          qp_error = 0.0
+
 
         #  唯一的对照变量：何时把新力矩施加给机器人
         if delay_control_cycles == 0:
@@ -632,6 +704,8 @@ def run_case(mode, ref, delay_ms=0):
           "posture_accel_leak": accel_leak,
           "tau_computed": tau_computed.copy(),
           "command_age_ms": (time_now - applied_source_time) * 1000.0,
+          "qp_strategy": qp_strategy,
+          "qp_accel_error": qp_error, 
         }
 
         for key, value in record.items():

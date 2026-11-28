@@ -129,7 +129,6 @@ def calculate_dynamics_bias(q, dq, controller, osc):
   jdq = controller.kinematics.jacobian_dot(q, dq) @ dq
   return V, G, h, jdq
 
-
 def report_total_result(name, tau, D, h, jdq, *, acceleration_target, torque_limit):
   """输出总力矩结果，返回实际加速度、误差范数和各关节力矩余量。"""
   a_actual = D @ (tau - h) + jdq
@@ -143,4 +142,48 @@ def report_total_result(name, tau, D, h, jdq, *, acceleration_target, torque_lim
   print("各关节剩余力矩余量 [Nm]:", margin)
   print("是否满足总力矩约束:", bool(np.all(margin >= -1e-5)))
   return a_actual, error, margin
+
+
+def solve_total_torque_step(D,b,tau_nom,torque_limit,*,rho=1e-4,task_tol=1e-4,):
+  """计算单个控制周期的受约束总力矩。
+
+  优先直接使用可行的参考力矩。
+  参考力矩不可行时尝试硬任务QP。
+  只有硬任务被确认不可行时才切换软任务QP。
+
+  返回：
+    tau:最终总力矩
+    strategy:nominal、hard 或 soft
+    error:任务加速度残差范数
+  """
+
+  if not all( np.all(np.isfinite(v))for v in (D, b, tau_nom, torque_limit)):
+    raise RuntimeError("QP输入包含非有限数值")
+  if np.any(torque_limit <= 0):
+    raise ValueError("力矩限制必须为正数")
+  # 参考力矩已经可行时无需启动求解器
+  nominal_error = np.linalg.norm(D @ tau_nom - b)
+  if ( nominal_error <= task_tol and np.all(np.abs(tau_nom) <= torque_limit)):
+    return tau_nom.copy(), "nominal", nominal_error
+
+  # 尝试硬任务QP
+  warm_start = np.clip(tau_nom,-torque_limit,torque_limit,)
+  hard_result = solve_hard_task_qp( D, b, tau_nom, torque_limit, warm_start=warm_start,)
+  if hard_result.info.status_val == 1:
+    tau = get_solved_torque(hard_result, torque_limit)
+    error = np.linalg.norm(D @ tau - b)
+    if error > task_tol:
+      raise RuntimeError( f"硬任务QP加速度残差超限: {error}")
+    return tau, "hard", error
+
+  # 仅在明确判定原始问题不可行时允许降级
+  if hard_result.info.status_val not in (3, 4):
+    raise RuntimeError( f"硬任务QP数值求解异常: {hard_result.info.status}")
+
+  # 硬任务不可行，改用软任务QP
+  soft_result = solve_soft_task_qp( D,b, tau_nom,torque_limit, rho=rho, warm_start=warm_start,)
+  tau = get_solved_torque(soft_result, torque_limit)
+  error = np.linalg.norm(D @ tau - b)
+  return tau, "soft", error
+
 

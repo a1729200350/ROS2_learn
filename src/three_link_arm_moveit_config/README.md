@@ -84,6 +84,6 @@ ros2 launch three_link_arm_moveit_config move_group_gazebo.launch.py
 
 当前流程是采集 `/display_planned_path` 的新规划，保存 `t/q/dq/ddq`，转换为 `arm_base` 下的二维末端参考，再做 `100 Hz` 五次 Hermite 插值、动力学一致性检查和离线闭环实验，最后由文件驱动 ROS 节点执行。具体命令、依赖与文件覆盖行为见[工具 README](tools/README.md)。
 
-离线实验已整合为正则化、奇异方向、QP 可行性及 A/B/C 闭环对照入口，复用 `manual_tests/` 内的公共模块。闭环入口可选择控制方案和额外命令延迟，默认写入新的时间戳目录；这些离线方案没有自动接入在线 OSC 节点。
+离线实验覆盖正则化、奇异方向、QP 可行性和四种闭环方案。`D_qp` 支持总力矩约束与可选零空间姿态目标。使用方法见[离线闭环说明](tools/README.md#离线闭环与命令延迟)。
 
 `tools/` 和 `manual_tests/` 目前没有在 CMake 中安装，也未注册 `ros2 run` 入口；应从源码路径执行。数学核对、离线积分结果、已有 Gazebo 录包和真实硬件验收是不同证据，不能互相替代。

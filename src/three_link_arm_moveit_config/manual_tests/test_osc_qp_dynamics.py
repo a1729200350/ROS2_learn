@@ -100,8 +100,8 @@ def main():
       dq_posture_desired = np.zeros(3)
       ddq_posture_desired = np.zeros(3)
       # 保持与之前闭环仿真一致的姿态增益
-      Kp0 = np.eye(3) * 1.0
-      Kd0 = np.eye(3) * 0.5
+      Kp0 = np.eye(3) * 4.0
+      Kd0 = np.eye(3) * 2.0
       # 计算动态一致零空间姿态力矩
       tau_posture, posture_leak = calculate_posture_torque(
         J, M, D, A,

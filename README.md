@@ -441,7 +441,7 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 ### 13. 正则化、QP 与离线闭环对照
 
-`src/three_link_arm_moveit_config/manual_tests/` 已将重复逻辑整理为四个公共模块，提供奇异性分析、任务/零空间正则化、奇异方向降级、软/硬任务 QP，以及 A/B/C 闭环入口。闭环使用 `10 ms` 控制、`1 ms` 积分，可选择非负控制周期整数倍的命令延迟；结果默认写入新时间戳目录，拒绝覆盖已有目录。具体命令和结果字段见[工具说明](src/three_link_arm_moveit_config/tools/README.md#手动离线实验)。
+离线闭环支持 `A_strict`、`B_all_damped`、`C_split` 和 `D_qp` 四种模式。`D_qp` 在每个控制周期检查总力矩是否满足任务加速度和关节力矩上限，并可在轨迹末段平滑调整零空间姿态目标。控制周期为 `10 ms`，积分步长为 `1 ms`。运行示例和两组力矩上限的实测结果见[离线闭环工具说明](src/three_link_arm_moveit_config/tools/README.md#离线闭环与命令延迟)。
 
 本次检查通过 Python 语法、XML 解析、两个 Xacro 入口展开、三个轨迹分析入口及两个 QP 实验；总力矩实验还检查了非零速度下的零空间姿态项、主任务等式与力矩约束。现有样例的 A/B/C 三方案在 `0/20 ms` 延迟下共六组内存闭环均完成，检查了有限数值、力矩限制和延迟队列对应关系；没有生成或上传新的实验数据。这些离线方案尚未接入在线控制节点，本次没有进行 ROS/Gazebo 运行或硬件验证。
 

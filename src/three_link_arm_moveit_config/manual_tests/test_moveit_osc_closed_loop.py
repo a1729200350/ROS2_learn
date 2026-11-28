@@ -60,13 +60,28 @@ def plot_command_comparison(output, results):
 
 def main():
   parser = argparse.ArgumentParser(description="MoveIt OSC 离线闭环对照")
+  parser.add_argument("--posture-hold-q",
+  nargs=3,type=float,
+  default=None,
+  metavar=("Q1", "Q2", "Q3"),
+  help="可选的末端保持姿态目标 [rad]",)
+
+  parser.add_argument(
+  "--posture-transition-s",
+  type=float,
+  default=1.5,
+  help="零空间姿态目标的平滑过渡时间 [s]",
+  )
   parser.add_argument("reference")
   parser.add_argument("--modes", nargs="+", choices=sim.MODES, default=list(sim.MODES))
   parser.add_argument("--delay-ms", type=int, default=0)
   parser.add_argument("--output", type=Path)
   parser.add_argument("--baseline", type=Path)
+  parser.add_argument("--torque-limit",type=float,default=10.0,help="各关节对称总力矩限制 [Nm],默认10",)
   args = parser.parse_args()
-
+  # 检查力矩限制是否有效
+  if not (0.0 < args.torque_limit < float("inf")):
+    parser.error("--torque-limit 必须是正的有限数值")
   period_ms = sim.DT_CTRL * 1000.0
   cycles = round(args.delay_ms / period_ms)
   if args.delay_ms < 0 or abs(cycles * period_ms - args.delay_ms) > 1e-8:
@@ -100,7 +115,9 @@ def main():
   results = []
   for mode in args.modes:
     print(f"\n开始运行: {mode}", flush=True)
-    result = sim.run_case(mode, ref, delay_ms=args.delay_ms)
+    result = sim.run_case(mode, ref, delay_ms=args.delay_ms,torque_limit=args.torque_limit,
+    posture_hold_q=args.posture_hold_q if mode == "D_qp" else None,
+    posture_transition_s=args.posture_transition_s,)
     sim.report_case(result)
     if "max_cmd_age_ms" in result:
       print("力矩指令的滞后 [ms]:", result["max_cmd_age_ms"])
