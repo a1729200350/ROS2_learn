@@ -445,6 +445,24 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 本次检查通过 Python 语法、XML 解析、两个 Xacro 入口展开、三个轨迹分析入口及两个 QP 实验；总力矩实验还检查了非零速度下的零空间姿态项、主任务等式与力矩约束。现有样例的 A/B/C 三方案在 `0/20 ms` 延迟下共六组内存闭环均完成，检查了有限数值、力矩限制和延迟队列对应关系；没有生成或上传新的实验数据。这些离线方案尚未接入在线控制节点，本次没有进行 ROS/Gazebo 运行或硬件验证。
 
+### 14. 通过 ROS 2 Action 在线执行 OSC 轨迹
+
+构建并加载工作空间后，可在 Gazebo 中启动接受三关节轨迹的 OSC 动作服务：
+
+```bash
+ros2 launch three_link_arm_description three_link_arm_moveit_osc_action.launch.py
+```
+
+在另一个已加载环境的终端确认接口和控制器状态：
+
+```bash
+ros2 action info /osc_goal_probe/follow_joint_trajectory
+ros2 service call /osc_ready std_srvs/srv/Trigger '{}'
+ros2 control list_controllers
+```
+
+客户端应在服务就绪且 `effort_controller` 为 `active` 后，向上述端点发送 `control_msgs/action/FollowJointTrajectory` 目标。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。目标格式、取消请求和停止结果见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
+
 ## 测试
 
 ```bash

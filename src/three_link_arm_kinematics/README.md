@@ -19,8 +19,25 @@
 | `operational_space_control_monitor` | 二维末端任务与零空间姿态控制、单次/周期往返轨迹、力矩限幅和 16 字段跟踪消息 |
 | `osc_auto_activator` | 等待 `/osc_ready` 后激活 Gazebo 力矩控制器；不调用 `/osc_start` |
 | `moveit_osc_effort_monitor` | 加载 MoveIt NPZ，计算严格 OSC 主任务与移动姿态零空间力矩 |
+| `moveit_osc_action_server` | 接收在线三关节轨迹，发布执行反馈，处理路径容差、终点容差和取消请求 |
 
 节点源文件位于 [`three_link_arm_kinematics/`](three_link_arm_kinematics/)。位置型 mock 控制器不会消费 `/joint_effort_command`；独立软件仿真和 Gazebo 是两条不同的力矩闭环路径，不能混用状态源。
+
+## 在线轨迹动作服务
+
+[`moveit_osc_action_server.py`](three_link_arm_kinematics/moveit_osc_action_server.py) 以 100 Hz 控制，向动作客户端最多每 0.1 s 回报一次期望状态、实测位置和速度及其误差。启动 Gazebo 入口及查看服务状态的方法见[工作空间 README](../../README.md#14-通过-ros-2-action-在线执行-osc-轨迹)。
+
+**发送目标。** 服务端点为 `/osc_goal_probe/follow_joint_trajectory`，一次接受一个目标。轨迹必须包含 `joint1`、`joint2`、`joint3`，至少两个轨迹点，每点给出三个位置、速度和加速度。轨迹头时间戳为零，首点时间为零，其后严格递增。首点与反馈的逐关节位置差须在 0.02 rad 内，速度差须在 0.1 rad/s 内。末点速度和加速度的绝对值均须小于等于 `1e-8`。
+
+| 执行阶段 | 默认逐关节位置容差 | 默认逐关节速度容差 | 处理方式 |
+| --- | ---: | ---: | --- |
+| 跟踪路径 | 0.05 rad | 0.2 rad/s | 超限时尝试进入平滑停止 |
+| 保持终点 | 0.02 rad | 0.05 rad/s | 默认允许 1 s 达到容差，超时返回终点容差错误 |
+| 平滑停止后 | 0.02 rad | 0.02 rad/s | 停止参考结束后额外允许 1 s 收敛 |
+
+客户端可为具名关节指定路径和终点容差。位置、速度容差给零沿用默认值，给正值覆盖，给 `-1` 关闭该项检查。
+
+**取消与停止。** 接受取消请求或检测到路径超限时，服务用当前参考位置、速度和加速度生成 0.5 s 的[停止参考轨迹](three_link_arm_kinematics/stop_trajectory_sampler.py)。控制器先检查整段参考的位置、速度和加速度限位，再跟踪到停止姿态。只有实测位置和速度也进入停止容差，客户端才会收到取消完成或路径超限的最终结果。停止参考限位检查失败或收敛超时会进入 `FAULT`，控制循环持续发布零力矩。查看 `/osc_torque_debug` 可对照前三个限幅前力矩和后三个发布力矩。
 
 ## 计算模块与实验
 
