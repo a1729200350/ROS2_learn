@@ -11,7 +11,7 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'numpy', 'scipy', 'osqp'],
     zip_safe=True,
     maintainer='wkj',
     maintainer_email='a1729200350@gmail.com',
