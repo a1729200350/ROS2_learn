@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from three_link_arm_kinematics.osc_control_core import OSCControlCore\nfrom three_link_arm_kinematics.osc_torque_qp import TotalTorqueQPSolver
+from three_link_arm_kinematics.osc_control_core import OSCControlCore
+from three_link_arm_kinematics.osc_torque_qp import TotalTorqueQPSolver
 
 
 LIMIT = np.array([1.0, 1.0, 1.0])
