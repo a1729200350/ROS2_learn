@@ -30,6 +30,11 @@ class MoveItOSCActionServer(Node):
     self.start_time = None
     self.last_log_time = -1.0
     self.state = "IDLE"
+    # Active / Pending 双缓冲任务管理
+    self.active_context = None
+    self.pending_context = None
+    self.goal_contexts = {}
+    self.preempt_requested = False
     # 默认路径容差
     self.path_position_tolerance = np.full(3, 0.05)
     self.path_velocity_tolerance = np.full(3, 0.2)
@@ -52,14 +57,23 @@ class MoveItOSCActionServer(Node):
     # Action Feedback 发布周期
     self.feedback_period = 0.1
     self.last_feedback_time = -float("inf")
-    # 初始化 OSC 控制核心
-    self.core = OSCControlCore(torque_limit=(5.3, 5.3, 5.3))
+
+    # 允许启动时选择控制模式
+    self.declare_parameter("control_mode", "A_strict")
+    control_mode = self.get_parameter("control_mode").value
+    self.core = OSCControlCore(
+      torque_limit=(5.3, 5.3, 5.3),
+      control_mode=control_mode,
+    )
+    self.get_logger().info(f"当前 OSC 控制模式: {control_mode}")
+
     self.q = None
     self.dq = None
     self.hold_q = None
     self.last_joint_wall = None
     self.last_effort_wall = None
     self.last_raw_effort = None
+    self.last_commanded_torque = None
     self.last_sim = None
     self.effort_active = False
 
@@ -72,6 +86,7 @@ class MoveItOSCActionServer(Node):
     self.tau_pub = self.create_publisher(Float64MultiArray, "/joint_effort_command", 10)
     self.tracking_pub = self.create_publisher(Float64MultiArray, "/osc_tracking", 10)
     self.torque_debug_pub = self.create_publisher(Float64MultiArray, "/osc_torque_debug", 10)
+    self.qp_debug_pub = self.create_publisher(Float64MultiArray, "/osc_qp_debug", 10,)
     self.create_service(Trigger, "/osc_ready", self.on_ready)
 
     self.action_server = ActionServer(
@@ -124,8 +139,21 @@ class MoveItOSCActionServer(Node):
       return "关节速度过大"
     if np.max(np.abs(self.q - self.hold_q)) > 0.02:
       return "保持姿态误差过大"
-    if self.last_raw_effort is None or np.any(np.abs(self.last_raw_effort) > self.core.torque_limit):
-      return "需求力矩超限"
+    # 根据控制模式执行不同的就绪检查
+    if self.core.control_mode == "D_qp":
+      # D_qp 检查最终输出力矩
+      if self.last_commanded_torque is None:
+        return "尚无有效最终力矩"
+      if not np.all(np.isfinite(self.last_commanded_torque)):
+        return "最终输出力矩包含非法数值"
+      if np.any(np.abs(self.last_commanded_torque) > self.core.torque_limit + 1e-5):
+        return "最终输出力矩超限"
+    else:
+      # A_strict 保留原来的检查逻辑
+      if self.last_raw_effort is None or np.any(
+          np.abs(self.last_raw_effort) > self.core.torque_limit
+      ):
+        return "需求力矩超限"
     return None
   
   def on_ready(self, request, response):
@@ -133,6 +161,142 @@ class MoveItOSCActionServer(Node):
     response.success = reason is None
     response.message = reason or "OSC 已就绪"
     return response
+
+  #验证与上下文管理函数
+    # 检查新 Goal 的硬件与反馈条件，允许当前机械臂正在运动
+  def check_goal_ready(self):
+    now = time.monotonic()
+    if self.state == "FAULT":
+      return "OSC 当前处于 FAULT"
+    if not self.effort_active:
+      return "effort_controller 未激活"
+    if self.q is None or self.dq is None:
+      return "尚未获得有效关节反馈"
+    if self.last_joint_wall is None or now - self.last_joint_wall > 0.2:
+      return "关节反馈超时"
+    if self.last_effort_wall is None or now - self.last_effort_wall > 0.1:
+      return "尚无有效力矩"
+    if not np.all(np.isfinite(self.q)) or not np.all(np.isfinite(self.dq)):
+      return "关节反馈包含非法数值"
+    return None
+  
+  # 将 Goal 解析为独立候选任务，不修改当前 Active / Pending
+  def prepare_goal_request(self, goal_request, check_start=True):
+    stamp = goal_request.trajectory.header.stamp
+    if stamp.sec != 0 or stamp.nanosec != 0:
+      raise ValueError("暂不支持指定轨迹启动时间")
+    if goal_request.multi_dof_trajectory.points or goal_request.multi_dof_trajectory.joint_names:
+      raise ValueError("暂不支持多自由度轨迹")
+    if goal_request.component_path_tolerance or goal_request.component_goal_tolerance:
+      raise ValueError("暂不支持多自由度分量容差")
+
+    path_position, path_velocity = self.parse_tolerance(goal_request.path_tolerance, self.path_position_tolerance, self.path_velocity_tolerance)
+    goal_position, goal_velocity = self.parse_tolerance(goal_request.goal_tolerance, self.goal_position_tolerance, self.goal_velocity_tolerance)
+
+    duration = goal_request.goal_time_tolerance
+    if duration.sec < 0 or not 0 <= duration.nanosec < 1000000000:
+      raise ValueError("终点时间容差不合法")
+    goal_time = duration.sec + duration.nanosec * 1e-9
+    if goal_time == 0.0:
+      goal_time = self.goal_time_tolerance
+
+    data = self.parser.parse(goal_request.trajectory)
+    if check_start:
+      q_error = np.max(np.abs(data.q[0] - self.q))
+      dq_error = np.max(np.abs(data.dq[0] - self.dq))
+      if q_error > 0.02:
+        raise ValueError( f"当前关节位置未对准轨迹起点: {q_error:.6f}")
+      if dq_error > 0.1:
+        raise ValueError( f"轨迹起始速度不匹配: {dq_error:.6f}")
+    # 末点必须具有零速度，但允许有限的非零加速度
+    if np.max(np.abs(data.dq[-1])) > 1e-8:
+      raise ValueError("轨迹终点速度必须为零")
+    
+    sampler = TrajectorySampler(data)
+    config = {
+      "path_position": path_position,
+      "path_velocity": path_velocity,
+      "goal_position": goal_position,
+      "goal_velocity": goal_velocity,
+      "goal_time": goal_time,
+    }
+    return sampler, config
+
+  # 完成指定 Goal 的 Future
+  def resolve_goal_context(self, ctx, outcome):
+    if ctx is not None and not ctx["future"].done():
+      ctx["future"].set_result(outcome)
+
+  # 将一个完整任务安装为 Active
+  def activate_goal_context(self, ctx):
+    self.active_context = ctx
+    self.active_goal_handle = ctx["handle"]
+    self.execution_future = ctx["future"]
+    self.active_sampler = None
+    self.pending_sampler = ctx["sampler"]
+    self.goal_config = ctx["config"]
+    self.start_time = None
+    self.finish_start_time = None
+    self.last_log_time = -1.0
+    self.last_feedback_time = -float("inf")
+    self.stop_sampler = None
+    self.stop_start_time = None
+    self.stop_outcome = None
+    self.stop_peak_raw = np.zeros(3)
+    self.preempt_requested = False
+    self.state = "PREPARING"
+
+  # 当前 Goal 结束后，清理旧任务并尝试接管 Pending
+  def finish_active_context(self, ctx):
+    if self.active_context is not ctx:
+      return
+
+    self.active_context = None
+    self.active_goal_handle = None
+    self.execution_future = None
+    self.active_sampler = None
+    self.pending_sampler = None
+    self.goal_config = None
+    self.start_time = None
+    self.finish_start_time = None
+    self.stop_sampler = None
+    self.stop_start_time = None
+    self.stop_outcome = None
+    self.stop_peak_raw = np.zeros(3)
+
+    if self.state == "FAULT":
+      return
+
+    next_ctx = self.pending_context
+    self.pending_context = None
+    self.preempt_requested = False
+
+    if next_ctx is None:
+      self.state = "IDLE"
+      self.get_logger().info("当前无待执行 Goal，进入 IDLE")
+      return
+
+    if next_ctx["future"].done():
+      self.state = "IDLE"
+      return
+
+    # 交接前重新检查新轨迹起点
+    q_error = np.max(np.abs(next_ctx["sampler"].data.q[0] - self.q))
+    dq_error = np.max(np.abs(next_ctx["sampler"].data.dq[0] - self.dq))
+
+    if q_error > 0.02 or dq_error > 0.1:
+      self.resolve_goal_context(next_ctx, {
+        "success": False,
+        "error_code": FollowJointTrajectory.Result.INVALID_GOAL,
+        "message": f"Pending Goal 起点与停止后的实际状态不匹配: q_error={q_error:.6f}, dq_error={dq_error:.6f}",
+      })
+      self.state = "IDLE"
+      self.get_logger().warn("Pending Goal 起点检查失败，拒绝接管")
+      return
+
+    self.activate_goal_context(next_ctx)
+    self.get_logger().info("Pending -> Active，安全交接完成")
+
   
   # 发布关节力矩
   def publish_torque(self, torque):
@@ -141,6 +305,7 @@ class MoveItOSCActionServer(Node):
     self.tau_pub.publish(msg)
 
     # 发布 Action 执行反馈
+  
   def publish_feedback(self, elapsed, qd, dqd, ddqd, q, dq):
     if self.active_goal_handle is None or self.execution_future is None or self.execution_future.done():
       return
@@ -172,9 +337,17 @@ class MoveItOSCActionServer(Node):
     if self.state != "FAULT":
       self.get_logger().error(f"OSC FAULT: {reason}")
     self.state = "FAULT"
+    self.preempt_requested = False
     self.publish_torque(np.zeros(3))
-    if self.execution_future is not None and not self.execution_future.done():
-      self.execution_future.set_result({"success": False,"error_code": -100,"message": reason,})
+    outcome = {"success": False, "error_code": -100, "message": reason}
+    if self.active_context is not None:
+      self.resolve_goal_context(self.active_context, outcome.copy())
+    elif self.execution_future is not None and not self.execution_future.done():
+      self.execution_future.set_result(outcome.copy())
+    if self.pending_context is not None:
+      pending = self.pending_context
+      self.pending_context = None
+      self.resolve_goal_context(pending, outcome.copy())
 
   #新增容差解析函数
     # 解析客户端指定的逐关节容差
@@ -219,17 +392,19 @@ class MoveItOSCActionServer(Node):
     return None
 
   # 建立平滑停止轨迹
-  def begin_stop(self, now, qd, dqd, ddqd, canceled, reason):
+  def begin_stop(self, now, qd, dqd, ddqd, canceled, reason ,error_code=None):
     sampler = StopTrajectorySampler(qd, dqd, ddqd, duration=self.stop_duration)
     sampler.validate_limits()
 
     self.stop_sampler = sampler
     self.stop_start_time = now
     self.stop_peak_raw = np.zeros(3)
+    if error_code is None:
+      error_code = FollowJointTrajectory.Result.SUCCESSFUL if canceled else FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
     self.stop_outcome = {
       "success": False,
       "canceled": canceled,
-      "error_code": FollowJointTrajectory.Result.SUCCESSFUL if canceled else FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED,
+      "error_code": error_code,
       "message": reason,
     }
     self.state = "STOPPING"
@@ -237,71 +412,117 @@ class MoveItOSCActionServer(Node):
 
   #编写 Goal 接收回调
   def goal_callback(self, goal_request):
-    reason = self.check_ready()
-    if reason is not None or not self.effort_active:
-      self.get_logger().warn(f"拒绝 Goal: {reason or 'effort_controller 未激活'}")
+    reason = self.check_ready() if self.state == "IDLE" else self.check_goal_ready()
+    if reason is not None:
+      self.get_logger().warn(f"拒绝 Goal: {reason}")
       return GoalResponse.REJECT
     try:
-      # 当前测试版本仅支持立即执行的普通关节轨迹
-      stamp = goal_request.trajectory.header.stamp
-      if stamp.sec != 0 or stamp.nanosec != 0:
-        raise ValueError("暂不支持指定轨迹启动时间")
-      if goal_request.multi_dof_trajectory.points or goal_request.multi_dof_trajectory.joint_names:
-        raise ValueError("暂不支持多自由度轨迹")
-      if goal_request.component_path_tolerance or goal_request.component_goal_tolerance:
-        raise ValueError("暂不支持多自由度分量容差")
-      path_position, path_velocity = self.parse_tolerance(goal_request.path_tolerance, self.path_position_tolerance, self.path_velocity_tolerance)
-      goal_position, goal_velocity = self.parse_tolerance(goal_request.goal_tolerance, self.goal_position_tolerance, self.goal_velocity_tolerance)
-      duration = goal_request.goal_time_tolerance
-      if duration.sec < 0 or not 0 <= duration.nanosec < 1000000000:
-        raise ValueError("终点时间容差不合法")
-      goal_time = duration.sec + duration.nanosec * 1e-9
-      if goal_time == 0.0:
-        goal_time = self.goal_time_tolerance
-      data = self.parser.parse(goal_request.trajectory)
-      # 检查轨迹起点
-      if np.max(np.abs(data.q[0] - self.q)) > 0.02:
-        raise ValueError("当前关节位置未对准轨迹起点")
-      if np.max(np.abs(data.dq[0] - self.dq)) > 0.1:
-        raise ValueError("轨迹起始速度不匹配")
-      # 当前版本要求轨迹终点静止
-      if np.max(np.abs(data.dq[-1])) > 1e-8 or np.max(np.abs(data.ddq[-1])) > 1e-8:
-        raise ValueError("轨迹终点必须静止")
-      sampler = TrajectorySampler(data)
+      self.prepare_goal_request(goal_request,check_start=(self.state == "IDLE"))
     except ValueError as exc:
       self.get_logger().warn(f"拒绝 Goal: {exc}")
       return GoalResponse.REJECT
-    self.pending_sampler = sampler
-    self.goal_config = {
-      "path_position": path_position,
-      "path_velocity": path_velocity,
-      "goal_position": goal_position,
-      "goal_velocity": goal_velocity,
-      "goal_time": goal_time,
-    }
-    self.state = "PREPARING"
-    self.get_logger().info(f"Pending 轨迹已准备: {len(data.t)} 点, 时长 {sampler.duration:.3f}s")
     return GoalResponse.ACCEPT
 
   #编写 Goal 接受回调
-    # 保存当前任务句柄
   def handle_accepted_callback(self, goal_handle):
-    self.active_goal_handle = goal_handle
-    self.execution_future = Future(executor=self.executor)
-    self.get_logger().info("Goal 已接受，等待控制循环接管")
+    try:
+      check_start = (self.active_context is None and self.state == "IDLE")
+      sampler, config = self.prepare_goal_request(goal_handle.request,check_start=check_start)
+    except ValueError as exc:
+      ctx = {
+        "handle": goal_handle,
+        "sampler": None,
+        "config": None,
+        "future": Future(executor=self.executor),
+      }
+      self.goal_contexts[id(goal_handle)] = ctx
+      self.resolve_goal_context(ctx, {
+        "success": False,
+        "error_code": FollowJointTrajectory.Result.INVALID_GOAL,
+        "message": str(exc),
+      })
+      goal_handle.execute()
+      return
+    ctx = {
+      "handle": goal_handle,
+      "sampler": sampler,
+      "config": config,
+      "future": Future(executor=self.executor),
+    }
+    self.goal_contexts[id(goal_handle)] = ctx
+    if self.state == "FAULT":
+      self.resolve_goal_context(ctx, {
+        "success": False,
+        "error_code": -100,
+        "message": "OSC 已进入 FAULT",
+      })
+    elif self.active_context is None:
+      self.activate_goal_context(ctx)
+    elif self.state == "PREPARING":
+      old = self.active_context
+      if old["handle"].is_cancel_requested:
+        outcome = {
+          "success": False,
+          "canceled": True,
+          "error_code": FollowJointTrajectory.Result.SUCCESSFUL,
+          "message": "尚未启动的 Goal 已取消",
+        }
+      else:
+        outcome = {
+          "success": False,
+          "error_code": -100,
+          "message": "尚未启动的 Goal 被新 Goal 替换",
+        }
+
+      self.resolve_goal_context(old, outcome)
+      self.active_context = None
+      self.active_goal_handle = None
+      self.execution_future = None
+      self.active_sampler = None
+      self.pending_sampler = None
+      self.goal_config = None
+      self.state = "IDLE"
+      self.activate_goal_context(ctx)
+    else:
+      # Latest Goal Wins：替换旧 Pending
+      old = self.pending_context
+      if old is not None:
+        if old["handle"].is_cancel_requested:
+          outcome = {
+            "success": False,
+            "canceled": True,
+            "error_code": FollowJointTrajectory.Result.SUCCESSFUL,
+            "message": "Pending Goal 已取消",
+          }
+        else:
+          outcome = {
+            "success": False,
+            "error_code": -100,
+            "message": "Pending Goal 被更新的 Goal 替换",
+          }
+        self.resolve_goal_context(old, outcome)
+      self.pending_context = ctx
+      if self.state in ("EXECUTING", "FINISHING") and self.execution_future is not None and not self.execution_future.done():
+        self.preempt_requested = True
+      self.get_logger().info("新 Goal 已进入 Pending，等待当前任务安全停止")
     goal_handle.execute()
 
   #编写执行回调
-    # 非阻塞等待控制循环完成
   async def execute_callback(self, goal_handle):
+    ctx = self.goal_contexts.get(id(goal_handle))
+    if ctx is None:
+      result = FollowJointTrajectory.Result()
+      result.error_code = -100
+      result.error_string = "Goal 上下文不存在"
+      goal_handle.abort()
+      return result
     self.get_logger().info("等待轨迹执行结果")
-    outcome = await self.execution_future
-    # 故障状态优先于成功结果
+    outcome = await ctx["future"]
     if self.state == "FAULT" and (outcome["success"] or outcome.get("canceled", False)):
       outcome = {
         "success": False,
         "error_code": -100,
-        "message": "Action 返回成功前发生控制故障",
+        "message": "Action 返回前发生控制故障",
       }
     result = FollowJointTrajectory.Result()
     result.error_code = int(outcome["error_code"])
@@ -312,20 +533,8 @@ class MoveItOSCActionServer(Node):
       goal_handle.canceled()
     else:
       goal_handle.abort()
-    # 清理任务状态
-    self.pending_sampler = None
-    self.active_sampler = None
-    self.active_goal_handle = None
-    self.execution_future = None
-    self.start_time = None
-    self.finish_start_time = None
-    self.goal_config = None
-    self.stop_sampler = None
-    self.stop_start_time = None
-    self.stop_outcome = None
-    self.stop_peak_raw = np.zeros(3)
-    if self.state != "FAULT":
-      self.state = "IDLE"
+    self.finish_active_context(ctx)
+    self.goal_contexts.pop(id(goal_handle), None)
     return result
   
   # 100Hz OSC 在线控制
@@ -357,6 +566,18 @@ class MoveItOSCActionServer(Node):
     # 每个控制周期都计算 elapsed
     # 尚未开始执行轨迹时，elapsed 默认为 0
     elapsed = 0.0 if self.start_time is None else max(0.0, now - self.start_time)
+    # Pending Goal 收到 Cancel 后，独立取消，不影响 Active
+    if self.pending_context is not None and self.pending_context["handle"].is_cancel_requested:
+      canceled_ctx = self.pending_context
+      self.pending_context = None
+      self.preempt_requested = False
+      self.resolve_goal_context(canceled_ctx, {
+        "success": False,
+        "canceled": True,
+        "error_code": FollowJointTrajectory.Result.SUCCESSFUL,
+        "message": "Pending Goal 已取消",
+      })
+      self.get_logger().info("Pending Goal 已取消，Active 保持原执行流程")
     if self.state == "PREPARING" and self.active_goal_handle is not None and not self.active_goal_handle.is_cancel_requested:
       if not self.effort_active or np.max(np.abs(q - self.pending_sampler.data.q[0])) > 0.02:
         self.fault("轨迹接管条件不满足")
@@ -369,40 +590,71 @@ class MoveItOSCActionServer(Node):
       self.state = "EXECUTING"
       self.get_logger().info("Pending -> Active，开始 OSC 控制")
     try:
-      # 根据当前状态生成参考轨迹
       if self.state == "EXECUTING":
-        t = min(elapsed, self.active_sampler.duration)
-        qd, dqd, ddqd = self.active_sampler.sample(t)
+        # 运动阶段保留 MoveIt 原始轨迹参考
+        if elapsed < self.active_sampler.duration:
+          qd, dqd, ddqd = self.active_sampler.sample(elapsed)
+        else:
+          # 规划时间结束，切换为静态终点参考
+          qd = self.active_sampler.data.q[-1].copy()
+          dqd, ddqd = np.zeros(3), np.zeros(3)
       elif self.state == "STOPPING":
         qd, dqd, ddqd = self.stop_sampler.sample(now - self.stop_start_time)
       else:
         qd = self.hold_q.copy()
         dqd, ddqd = np.zeros(3), np.zeros(3)
       # Cancel 请求优先于路径容差判断
+      # 客户端主动 Cancel 优先级最高
       if self.state in ("PREPARING", "EXECUTING", "FINISHING") and self.active_goal_handle is not None and self.active_goal_handle.is_cancel_requested and not self.execution_future.done():
         if self.start_time is None:
           self.start_time = now
           self.last_feedback_time = -float("inf")
         self.begin_stop(now, qd, dqd, ddqd, True, "用户取消轨迹")
-      # 路径容差超限也进入平滑停止
+      # 新 Goal 到达，要求 Active 安全停止
+      elif self.preempt_requested and self.pending_context is not None and self.state in ("EXECUTING", "FINISHING"):
+        self.preempt_requested = False
+        self.begin_stop(now, qd, dqd, ddqd, False, "被新 Goal 抢占", error_code=-100)
+      # 路径容差超限
       elif self.state == "EXECUTING" and elapsed < self.active_sampler.duration:
         path_failure = self.check_path_tolerance(qd, dqd, q, dq)
         if path_failure is not None:
           self.begin_stop(now, qd, dqd, ddqd, False, path_failure)
       # 调用 OSC 控制算法
+      # 调用 OSC 控制算法并统计耗时
+      core_start = time.perf_counter()
       result = self.core.calculate(q, dq, qd, dqd, ddqd)
+      core_time_ms = (time.perf_counter() - core_start) * 1000.0
       torque = result["torque"]
-    except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
+    except (ValueError,RuntimeError, np.linalg.LinAlgError, FloatingPointError) as exc:
       self.fault(str(exc))
       return
     # 发布力矩
     self.publish_torque(torque)
     self.last_raw_effort = result["raw"].copy()
+    # 保存最终发送给控制器的力矩
+    self.last_commanded_torque = torque.copy()
     self.last_effort_wall = time.monotonic()
     # 监测限幅前后的关节力矩
     torque_debug = Float64MultiArray()
     torque_debug.data = np.concatenate([result["raw"], torque]).tolist()
     self.torque_debug_pub.publish(torque_debug)
+    # 发布 QP 策略与计算性能
+    strategy_code = {
+      "clip": 0,
+      "nominal": 1,
+      "hard": 2,
+      "soft": 3,
+    }
+
+    qp_debug = Float64MultiArray()
+    qp_debug.data = [
+      float(strategy_code[result["strategy"]]),
+      float(result["accel_error"]),
+      float(result["torque_margin"]),
+      float(result["qp_time_ms"]),
+      float(core_time_ms),]
+    self.qp_debug_pub.publish(qp_debug)
+
     # 保持原有 tracking 数据格式
     xd, x = result["xd"], result["x"]
     tracking = np.concatenate([[elapsed], xd, x, xd - x, q, dq, torque])
@@ -467,13 +719,18 @@ class MoveItOSCActionServer(Node):
   #编写取消回调
     # 接收当前任务的取消请求
   def cancel_callback(self, goal_handle):
+    # Pending Goal 可以独立取消
+    if self.pending_context is not None and goal_handle is self.pending_context["handle"]:
+      self.get_logger().info("接受 Pending Goal Cancel 请求")
+      return CancelResponse.ACCEPT
+    # 只允许取消当前 Active
     if goal_handle is not self.active_goal_handle:
       return CancelResponse.REJECT
     if self.state not in ("PREPARING", "EXECUTING", "FINISHING"):
       return CancelResponse.REJECT
     if self.execution_future is None or self.execution_future.done():
       return CancelResponse.REJECT
-    self.get_logger().info("接受 Cancel 请求，等待控制循环处理")
+    self.get_logger().info("接受 Active Goal Cancel 请求")
     return CancelResponse.ACCEPT
 
 #编写主函数

@@ -8,6 +8,11 @@ from launch.event_handlers import OnProcessExit
 from launch.actions import ( IncludeLaunchDescription, RegisterEventHandler, )
 from launch.launch_description_sources import (PythonLaunchDescriptionSource,)
 from launch_ros.actions import Node
+control_mode_arg = DeclareLaunchArgument(
+    "control_mode",
+    default_value="A_strict",
+    description="OSC control mode: A_strict or D_qp",
+  )
 def generate_launch_description():
   description_share = get_package_share_directory( "three_link_arm_description")
   gazebo_share = get_package_share_directory("ros_gz_sim")
@@ -78,7 +83,10 @@ def generate_launch_description():
     package="three_link_arm_kinematics",
     executable="moveit_osc_action_server",
     output="screen",
-    parameters=[{"use_sim_time": True}],
+    parameters=[{
+      "use_sim_time": True,
+      "control_mode": LaunchConfiguration("control_mode"),
+    }],
     remappings=[("/joint_effort_command", "/effort_controller/commands")],
   )
   
@@ -112,4 +120,5 @@ def generate_launch_description():
     # 力矩控制器加载成功后，启动 OSC 和自动激活节点
     RegisterEventHandler(OnProcessExit(target_action=effort_spawner,on_exit=lambda event, context: ([osc_node,auto_activator_node] if event.returncode == 0 else []),)),
     spawn_robot,
+    control_mode_arg,
   ])
