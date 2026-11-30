@@ -129,8 +129,10 @@ class MoveItOSCActionServer(Node):
       return "关节速度过大"
     if np.max(np.abs(self.q - self.hold_q)) > 0.02:
       return "保持姿态误差过大"
-    if self.last_raw_effort is None or np.any(np.abs(self.last_raw_effort) > self.core.torque_limit):
-      return "需求力矩超限"
+    # 原始 OSC 参考力矩可以超过限制；D-QP 会在本周期内分配可行总力矩。
+    # 最终指令的力矩边界由 OSCControlCore 和 TotalTorqueQPSolver 保证。
+    if self.last_raw_effort is None:
+      return "尚无有效 OSC 计算结果"
     return None
   
   def on_ready(self, request, response):
@@ -599,7 +601,7 @@ class MoveItOSCActionServer(Node):
       # 调用 OSC 控制算法
       result = self.core.calculate(q, dq, qd, dqd, ddqd)
       torque = result["torque"]
-    except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
+    except (ValueError, RuntimeError, np.linalg.LinAlgError, FloatingPointError) as exc:
       self.fault(str(exc))
       return
     # 发布力矩
