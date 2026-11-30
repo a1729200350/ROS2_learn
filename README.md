@@ -461,7 +461,7 @@ ros2 service call /osc_ready std_srvs/srv/Trigger '{}'
 ros2 control list_controllers
 ```
 
-客户端应在服务就绪且 `effort_controller` 为 `active` 后，向上述端点发送 `control_msgs/action/FollowJointTrajectory` 目标。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。目标格式、取消请求和停止结果见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
+首次发送 `control_msgs/action/FollowJointTrajectory` 目标前，确认 `/osc_ready` 返回就绪且 `effort_controller` 为 `active`。如果要替换正在执行的轨迹，可直接向同一端点发送新目标。服务先平滑停止当前轨迹，再检查最新待执行轨迹的起点。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。目标格式、取消请求和停止结果见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
 
 ## 测试
 
