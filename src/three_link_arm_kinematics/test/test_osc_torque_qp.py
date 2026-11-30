@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from three_link_arm_kinematics.osc_torque_qp import TotalTorqueQPSolver
+from three_link_arm_kinematics.osc_control_core import OSCControlCore\nfrom three_link_arm_kinematics.osc_torque_qp import TotalTorqueQPSolver
 
 
 LIMIT = np.array([1.0, 1.0, 1.0])
@@ -107,3 +107,21 @@ def test_rejects_invalid_inputs(matrix, target, reference):
 def test_rejects_invalid_torque_limit():
     with pytest.raises(ValueError):
         TotalTorqueQPSolver([1.0, 0.0, 1.0])
+
+def test_osc_core_returns_qp_control_at_hold_pose():
+    core = OSCControlCore(torque_limit=(5.3, 5.3, 5.3))
+    position = np.array([0.5, -0.8, 1.2])
+    velocity = np.zeros(3)
+
+    result = core.calculate(
+        position,
+        velocity,
+        position,
+        velocity,
+        velocity,
+    )
+
+    assert result["strategy"] == "nominal"
+    assert np.all(np.isfinite(result["torque"]))
+    assert np.all(np.abs(result["torque"]) <= core.torque_limit)
+    assert result["min_torque_margin"] >= 0.0
