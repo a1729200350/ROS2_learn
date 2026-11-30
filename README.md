@@ -443,7 +443,7 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 离线闭环支持 `A_strict`、`B_all_damped`、`C_split` 和 `D_qp` 四种模式。`D_qp` 在每个控制周期检查总力矩是否满足任务加速度和关节力矩上限，并可在轨迹末段平滑调整零空间姿态目标。控制周期为 `10 ms`，积分步长为 `1 ms`。运行示例和两组力矩上限的实测结果见[离线闭环工具说明](src/three_link_arm_moveit_config/tools/README.md#离线闭环与命令延迟)。
 
-本次检查通过 Python 语法、XML 解析、两个 Xacro 入口展开、三个轨迹分析入口及两个 QP 实验；总力矩实验还检查了非零速度下的零空间姿态项、主任务等式与力矩约束。现有样例的 A/B/C 三方案在 `0/20 ms` 延迟下共六组内存闭环均完成，检查了有限数值、力矩限制和延迟队列对应关系；没有生成或上传新的实验数据。这些离线方案尚未接入在线控制节点，本次没有进行 ROS/Gazebo 运行或硬件验证。
+此前的离线验证通过了 Python 语法、XML 解析、Xacro 展开、轨迹分析入口及 QP 实验；总力矩实验还检查了非零速度下的零空间姿态项、主任务等式与力矩约束。现已新增在线 D-QP 控制核心：Action Server 默认走 nominal → hard → soft 策略，保留 5.3 N·m 总力矩限制，并通过 `/osc_qp_debug` 独立发布求解诊断。新增的求解器单元测试和 ROS/Gazebo 在线行为尚待用户本地构建与验证；不能把离线结果当作在线验收。
 
 ### 14. 通过 ROS 2 Action 在线执行 OSC 轨迹
 
@@ -461,7 +461,7 @@ ros2 service call /osc_ready std_srvs/srv/Trigger '{}'
 ros2 control list_controllers
 ```
 
-首次发送 `control_msgs/action/FollowJointTrajectory` 目标前，确认 `/osc_ready` 返回就绪且 `effort_controller` 为 `active`。如果要替换正在执行的轨迹，可直接向同一端点发送新目标。服务先平滑停止当前轨迹，再检查最新待执行轨迹的起点。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。目标格式、取消请求和停止结果见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
+首次发送 `control_msgs/action/FollowJointTrajectory` 目标前，确认 `/osc_ready` 返回就绪且 `effort_controller` 为 `active`。如果要替换正在执行的轨迹，可直接向同一端点发送新目标。服务先平滑停止当前轨迹，再检查最新待执行轨迹的起点。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。当前 Action Server 默认启用在线 D-QP，限幅为每关节 `5.3 N·m`；还需在运行环境安装 OSQP（当前 `.venv` 可执行 `python -m pip install osqp scipy`），并通过 `/osc_qp_debug` 检查策略码、任务残差、力矩余量和求解耗时。目标格式、取消请求和停止结果见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
 
 ## 测试
 
