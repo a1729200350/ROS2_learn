@@ -58,7 +58,7 @@ class MoveItOSCActionServer(Node):
     self.feedback_period = 0.1
     self.last_feedback_time = -float("inf")
     # 初始化 OSC 控制核心
-    self.core = OSCControlCore(torque_limit=(5.3, 5.3, 5.3))
+    self.core = OSCControlCore(\n      torque_limit=(5.3, 5.3, 5.3),\n      use_qp=True,\n    )
     self.q = None
     self.dq = None
     self.hold_q = None
@@ -76,7 +76,7 @@ class MoveItOSCActionServer(Node):
     # 力矩指令与跟踪日志
     self.tau_pub = self.create_publisher(Float64MultiArray, "/joint_effort_command", 10)
     self.tracking_pub = self.create_publisher(Float64MultiArray, "/osc_tracking", 10)
-    self.torque_debug_pub = self.create_publisher(Float64MultiArray, "/osc_torque_debug", 10)
+    self.torque_debug_pub = self.create_publisher(Float64MultiArray, "/osc_torque_debug", 10)\n    self.qp_debug_pub = self.create_publisher(Float64MultiArray, "/osc_qp_debug", 10)
     self.create_service(Trigger, "/osc_ready", self.on_ready)
 
     self.action_server = ActionServer(
@@ -609,7 +609,7 @@ class MoveItOSCActionServer(Node):
     # 监测限幅前后的关节力矩
     torque_debug = Float64MultiArray()
     torque_debug.data = np.concatenate([result["raw"], torque]).tolist()
-    self.torque_debug_pub.publish(torque_debug)
+    self.torque_debug_pub.publish(torque_debug)\n    qp_debug = Float64MultiArray()\n    qp_debug.data = [\n      float(result["strategy_code"]),\n      float(result["accel_error"]),\n      float(result["min_torque_margin"]),\n      float(result["solve_time_ms"]),\n      float(result["iterations"]),\n      float(result["primal_residual"]),\n      float(result["dual_residual"]),\n      float(result["solver_status_val"]),\n      float(result["hard_status_val"]),\n    ]\n    self.qp_debug_pub.publish(qp_debug)
     # 保持原有 tracking 数据格式
     xd, x = result["xd"], result["x"]
     tracking = np.concatenate([[elapsed], xd, x, xd - x, q, dq, torque])
