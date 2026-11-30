@@ -19,19 +19,61 @@ class StopTrajectorySampler:
     # 检查整个停止轨迹的参考状态限位
   def validate_limits(self, position_limit=3.14, velocity_limit=2.0, acceleration_limit=1.0):
     T = self.duration
+
     v1 = self.dq0 + T * self.ddq0 / 3.0
-    # Bézier 控制点
+
+    # 位置与速度控制点
     q1 = self.q0 + T * self.dq0 / 4.0
+
     q_points = np.stack([self.q0, q1, self.q_stop])
     dq_points = np.stack([self.dq0, v1, np.zeros(3)])
-    ddq_points = np.stack([self.ddq0, -3.0 * v1 / T, np.zeros(3)])
+
     if np.any(np.abs(q_points) > position_limit):
       raise ValueError("停止轨迹位置限位检查失败")
+
     if np.any(np.abs(dq_points) > velocity_limit):
       raise ValueError("停止轨迹速度限位检查失败")
-    if np.any(np.abs(ddq_points) > acceleration_limit):
-      raise ValueError("停止轨迹加速度限位检查失败")
-  
+
+    # 根据实际停止轨迹的解析加速度计算最大值
+    # ddq(s) = a*s^2 + b*s + c
+
+    a = 6.0 * self.dq0 / T + 3.0 * self.ddq0
+    b = -6.0 * self.dq0 / T - 4.0 * self.ddq0
+    c = self.ddq0
+
+    # 二次函数在区间 [0,1] 的端点值
+    max_abs_ddq = np.maximum(
+      np.abs(c),
+      np.abs(a + b + c)
+    )
+
+    # 检查区间内部的极值点
+    for i in range(3):
+      if abs(a[i]) > 1e-12:
+        s_peak = -b[i] / (2.0 * a[i])
+
+        if 0.0 < s_peak < 1.0:
+          peak = (
+            a[i] * s_peak**2
+            + b[i] * s_peak
+            + c[i]
+          )
+
+          max_abs_ddq[i] = max(
+            max_abs_ddq[i],
+            abs(peak)
+          )
+
+    if np.any(max_abs_ddq > acceleration_limit + 1e-9):
+      i = int(np.argmax(max_abs_ddq))
+
+      raise ValueError(
+        f"停止轨迹加速度限位检查失败: "
+        f"joint_index={i}, "
+        f"max_abs={max_abs_ddq[i]:.6f}, "
+        f"limit={acceleration_limit:.6f}"
+      )
+
   # 采样停止轨迹
   def sample(self, t):
     if not np.isfinite(t):

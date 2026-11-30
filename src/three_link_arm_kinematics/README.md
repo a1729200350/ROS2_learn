@@ -27,7 +27,9 @@
 
 [`moveit_osc_action_server.py`](three_link_arm_kinematics/moveit_osc_action_server.py) 以 100 Hz 控制，向动作客户端最多每 0.1 s 回报一次期望状态、实测位置和速度及其误差。启动 Gazebo 入口及查看服务状态的方法见[工作空间 README](../../README.md#14-通过-ros-2-action-在线执行-osc-轨迹)。
 
-**发送目标。** 服务端点为 `/osc_goal_probe/follow_joint_trajectory`，一次接受一个目标。轨迹必须包含 `joint1`、`joint2`、`joint3`，至少两个轨迹点，每点给出三个位置、速度和加速度。轨迹头时间戳为零，首点时间为零，其后严格递增。首点与反馈的逐关节位置差须在 0.02 rad 内，速度差须在 0.1 rad/s 内。末点速度和加速度的绝对值均须小于等于 `1e-8`。
+**启动与反馈。** 空闲状态下，`/osc_ready` 要求已累计 20 条有效的关节反馈，相邻有效反馈的间隔不超过 200 ms。同时还会检查保持姿态、速度和力矩。首次接管前若反馈超时，服务暂缓接管，反馈稳定后重新检查就绪条件。`effort_controller` 曾进入 `active` 后，反馈超时或控制器意外退出 `active` 会锁定 `FAULT`，控制循环持续发布零力矩。故障日志中的 `state_age_ms` 是距上次有效反馈的时间，`loop_gap_ms` 是最近两次进入控制循环的间隔，均使用单调时钟。
+
+**发送目标。** 服务端点为 `/osc_goal_probe/follow_joint_trajectory`。轨迹必须包含 `joint1`、`joint2`、`joint3`，至少两个轨迹点，每点给出三个位置、速度和加速度。轨迹头时间戳为零，首点时间为零，其后严格递增。首点与反馈的逐关节位置差须在 0.02 rad 内，速度差须在 0.1 rad/s 内。每个关节的末点速度绝对值须小于等于 `1e-8`，末点加速度可为有限的非零值。规划时间结束后，服务以零速度、零加速度保持终点。
 
 | 执行阶段 | 默认逐关节位置容差 | 默认逐关节速度容差 | 处理方式 |
 | --- | ---: | ---: | --- |
@@ -37,11 +39,13 @@
 
 客户端可为具名关节指定路径和终点容差。位置、速度容差给零沿用默认值，给正值覆盖，给 `-1` 关闭该项检查。
 
-**取消与停止。** 接受取消请求或检测到路径超限时，服务用当前参考位置、速度和加速度生成 0.5 s 的[停止参考轨迹](three_link_arm_kinematics/stop_trajectory_sampler.py)。控制器先检查整段参考的位置、速度和加速度限位，再跟踪到停止姿态。只有实测位置和速度也进入停止容差，客户端才会收到取消完成或路径超限的最终结果。停止参考限位检查失败或收敛超时会进入 `FAULT`，控制循环持续发布零力矩。查看 `/osc_torque_debug` 可对照前三个限幅前力矩和后三个发布力矩。
+**运行中替换目标。** 服务最多保留一个待执行目标，后到的合格目标替换之前等待的目标。当前轨迹尚在准备时可直接替换。若正在跟踪或保持终点，服务先平滑停止，再用实测关节状态检查待执行轨迹的起点。任一关节位置差超过 0.02 rad 或速度差超过 0.1 rad/s，待执行目标以 `INVALID_GOAL` 结束。待执行目标可以单独取消，已经开始的停止过程会继续完成。
+
+**取消与停止。** 当前轨迹因取消、目标替换或路径超限而需要停止时，服务用当前参考位置、速度和加速度生成 0.5 s 的[停止参考轨迹](three_link_arm_kinematics/stop_trajectory_sampler.py)。服务用控制点检查位置和速度限位，并对每个关节的二次加速度曲线求峰值，检查两个端点和区间内的极值点。默认加速度上限为 1 rad/s²。超限日志给出从 0 开始的关节索引 `joint_index`、实际峰值 `max_abs` 和上限 `limit`。只有实测位置和速度也进入停止容差，客户端才会收到取消完成或路径超限的最终结果。停止参考限位检查失败或收敛超时会进入 `FAULT`，控制循环持续发布零力矩。查看 `/osc_torque_debug` 可对照前三个限幅前力矩和后三个发布力矩。
 
 ## OSC 力矩计算模式
 
-[`OSCControlCore`](three_link_arm_kinematics/osc_control_core.py) 默认使用 `A_strict`，将各关节的参考力矩裁剪到配置上限。直接调用 Python 接口时，可用 `OSCControlCore(control_mode="D_qp")` 选择[总力矩 QP 求解器](three_link_arm_kinematics/osc_torque_qp.py)，需要 NumPy、SciPy 和 OSQP。当前在线动作服务使用默认模式。
+[`OSCControlCore`](three_link_arm_kinematics/osc_control_core.py) 默认使用 `A_strict`，将各关节的参考力矩裁剪到配置上限。直接调用 Python 接口时，可用 `OSCControlCore(control_mode="D_qp")` 选择[总力矩 QP 求解器](three_link_arm_kinematics/osc_torque_qp.py)，需要 NumPy、SciPy 和 OSQP。在线动作服务也可通过启动参数 `control_mode:=D_qp` 选用该模式。`/osc_qp_debug` 依次发布策略编号（0 为 `clip`、1 为 `nominal`、2 为 `hard`、3 为 `soft`）、任务残差、最小力矩余量、力矩策略计算耗时和控制核心总耗时，后两项单位为 ms。
 
 `calculate()` 的结果中，`raw` 和 `torque` 分别是参考力矩和输出力矩，`strategy` 标记本次计算采用的策略。D 模式先尝试直接使用可行参考力矩（`nominal`），再尝试满足任务加速度等式和力矩上限的解（`hard`）。若求解器判定硬约束问题不可行，则保留力矩上限并最小化任务误差（`soft`）。可用 `accel_error` 查看任务残差，用 `torque_margin` 查看各关节中最小的剩余力矩余量。
 

@@ -76,6 +76,15 @@ class MoveItOSCActionServer(Node):
     self.last_commanded_torque = None
     self.last_sim = None
     self.effort_active = False
+    # 控制器是否曾经成功接管
+    self.controller_ever_active = False
+    # 控制循环间隔监测
+    self.last_control_loop_wall = None
+    self.last_loop_gap_ms = None
+    # 启动阶段关节反馈稳定性检查
+    self.valid_joint_streak = 0
+    self.startup_feedback_required = 20
+    self.startup_feedback_waiting = False
 
     # 订阅实际关节状态
     self.create_subscription(JointState, "/joint_states", self.on_joint_state, 10)
@@ -113,22 +122,51 @@ class MoveItOSCActionServer(Node):
     q = np.array([msg.position[i] for i in indices], dtype=float)
     dq = np.array([msg.velocity[i] for i in indices], dtype=float)
     if np.all(np.isfinite(q)) and np.all(np.isfinite(dq)):
+      now_wall = time.monotonic()
+      # 首次反馈或反馈间隔超过200ms，重新累计稳定次数
+      if (self.last_joint_wall is None or now_wall - self.last_joint_wall > 0.2):
+        self.valid_joint_streak = 0
+      # 连续有效反馈计数，最多记录20次
+      self.valid_joint_streak = min(self.valid_joint_streak + 1, self.startup_feedback_required,)
       self.q = q
       self.dq = dq
-      self.last_joint_wall = time.monotonic()
+      self.last_joint_wall = now_wall
+
   # 获取 effort_controller 激活状态
   def on_controller_activity(self, msg):
     active = any(c.name == "effort_controller" and c.state.label == "active" for c in msg.controllers)
-    if self.effort_active and not active:
-      self.fault("effort_controller 意外停止")
+    was_active = self.effort_active
     self.effort_active = active
+    # 记录控制器第一次成功接管
+    if active and not self.controller_ever_active:
+      self.controller_ever_active = True
+      self.get_logger().info( "effort_controller 首次成功接管")
+    # 曾经接管成功，后来意外停止，立即故障锁定
+    if was_active and not active:
+      self.fault("effort_controller 意外停止")
 
   #新增就绪检查与故障处理
       # 检查控制器是否具备执行条件
   def check_ready(self):
     now = time.monotonic()
+    # 故障状态必须明确报告，不能当作普通忙碌状态
+    if self.state == "FAULT":
+      return "OSC 当前处于 FAULT"
     if self.state != "IDLE":
       return "OSC 当前非空闲状态"
+    if self.q is None or self.dq is None or self.hold_q is None:
+      return "尚未获得有效保持姿态"
+    if self.last_joint_wall is None or now - self.last_joint_wall > 0.2:
+      return "关节反馈超时"
+    # 启动阶段要求连续20条有效关节反馈
+    if (
+      self.startup_feedback_waiting
+      or self.valid_joint_streak < self.startup_feedback_required
+    ):
+      return (
+        f"启动阶段等待关节反馈稳定 "
+        f"({self.valid_joint_streak}/{self.startup_feedback_required})"
+      )
     if self.q is None or self.dq is None or self.hold_q is None:
       return "尚未获得有效保持姿态"
     if self.last_joint_wall is None or now - self.last_joint_wall > 0.2:
@@ -335,7 +373,25 @@ class MoveItOSCActionServer(Node):
   # 沿用原 Gazebo 实验的故障保护策略
   def fault(self, reason):
     if self.state != "FAULT":
-      self.get_logger().error(f"OSC FAULT: {reason}")
+      now_wall = time.monotonic()
+      # 距离上次有效关节反馈的时间
+      if self.last_joint_wall is None:
+        state_age_text = "n/a"
+      else:
+        state_age_text = (f"{(now_wall - self.last_joint_wall) * 1000.0:.1f}")
+      # 两次控制循环进入之间的间隔
+      if self.last_loop_gap_ms is None:
+        loop_gap_text = "n/a"
+      else:
+        loop_gap_text = f"{self.last_loop_gap_ms:.1f}"
+
+      self.get_logger().error(
+        f"OSC FAULT: {reason} | "
+        f"state_age_ms={state_age_text} | "
+        f"loop_gap_ms={loop_gap_text} | "
+        f"effort_active={self.effort_active} | "
+        f"controller_ever_active={self.controller_ever_active}"
+      )
     self.state = "FAULT"
     self.preempt_requested = False
     self.publish_torque(np.zeros(3))
@@ -539,15 +595,57 @@ class MoveItOSCActionServer(Node):
   
   # 100Hz OSC 在线控制
   def control_loop(self):
+   # 记录控制循环两次进入之间的实际间隔
+    now_wall = time.monotonic()
+    if self.last_control_loop_wall is None:
+      self.last_loop_gap_ms = None
+    else:
+      self.last_loop_gap_ms = (
+        now_wall - self.last_control_loop_wall
+      ) * 1000.0
+    self.last_control_loop_wall = now_wall
+    # FAULT 状态保持原来的零力矩保护
     if self.state == "FAULT":
       self.publish_torque(np.zeros(3))
       return
     if self.q is None or self.dq is None:
       return
-    now_wall = time.monotonic()
-    if now_wall - self.last_joint_wall > 0.2:
-      self.fault("关节反馈超时")
+    if self.last_joint_wall is None:
       return
+    # 计算关节反馈实际年龄
+    state_age = now_wall - self.last_joint_wall
+    # 关节反馈超过200ms
+    if state_age > 0.2:
+      # 控制器曾经接管过：必须故障锁定
+      if self.controller_ever_active:
+        self.fault("关节反馈超时")
+      else:
+        # 控制器尚未接管：进入启动等待，不进入FAULT
+        if not self.startup_feedback_waiting:
+          loop_gap_text = (
+            "n/a"
+            if self.last_loop_gap_ms is None
+            else f"{self.last_loop_gap_ms:.1f}"
+          )
+          self.get_logger().warning(
+            "启动阶段关节反馈超时，暂缓控制器接管: "
+            f"state_age_ms={state_age * 1000.0:.1f}, "
+            f"loop_gap_ms={loop_gap_text}"
+          )
+        self.startup_feedback_waiting = True
+        self.valid_joint_streak = 0
+      return
+
+    # 反馈恢复后，必须重新累计20条连续有效数据
+    if self.startup_feedback_waiting:
+      if self.valid_joint_streak < self.startup_feedback_required:
+        return
+      self.startup_feedback_waiting = False
+      self.get_logger().info(
+        "启动阶段关节反馈已恢复并稳定: "
+        f"{self.valid_joint_streak} 条连续有效反馈"
+      )
+
     now = self.get_clock().now().nanoseconds * 1e-9
     if now <= 0:
       return
@@ -693,7 +791,7 @@ class MoveItOSCActionServer(Node):
         self.state = "FINISHING"
         self.finish_start_time = self.start_time + self.active_sampler.duration
         self.get_logger().info("轨迹采样结束，进入终点保持与容差检查")
-    if self.state == "FINISHING"and self.execution_future is not None and not self.execution_future.done():
+    if self.state == "FINISHING" and self.execution_future is not None and not self.execution_future.done():
       position_error = np.abs(self.hold_q - q)
       velocity_error = np.abs(dq)
       position_ok = np.all(position_error <= self.goal_config["goal_position"])
