@@ -15,6 +15,16 @@
 
 精选轨迹 NPZ、分析 NPZ 和图片继续跟踪；实验目录中的新增数据默认仅本地保存。原始 MCAP 不再纳入 Git，新克隆无法直接运行依赖历史录包的分析命令，需要先取得完整录包。数据保留范围见[首页规则](../../../README.md#实验数据管理)，本次未修改任何工具的读写路径。
 
+## 预览和发送轨迹 ZIP
+
+[`send_moveit_osc_goal.py`](send_moveit_osc_goal.py) 从 ZIP 根目录读取 `moveit_trajectory.yaml`。加载 ROS 2 环境后，在工作空间根目录运行以下命令，将示例路径换成本地轨迹文件。
+
+```bash
+python3 src/three_link_arm_moveit_config/tools/send_moveit_osc_goal.py /path/to/trajectory.zip
+```
+
+默认只打印关节名称、点数、时长和端点数据。要执行时，在命令末尾加 `--send`。工具会清零历史时间戳、查询 `/osc_ready`，然后向 OSC 动作服务发送目标并等待结果。当前服务要求末点每个关节的速度和加速度绝对值均不超过 `1e-8`。工具保留 ZIP 中的端点数据，预览时可先核对这项要求。
+
 ## 采集新规划
 
 在 ROS 2 环境中具备 `rclpy`、`moveit_msgs` 和 NumPy 后，从工作空间根目录启动：

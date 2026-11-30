@@ -39,6 +39,12 @@
 
 **取消与停止。** 接受取消请求或检测到路径超限时，服务用当前参考位置、速度和加速度生成 0.5 s 的[停止参考轨迹](three_link_arm_kinematics/stop_trajectory_sampler.py)。控制器先检查整段参考的位置、速度和加速度限位，再跟踪到停止姿态。只有实测位置和速度也进入停止容差，客户端才会收到取消完成或路径超限的最终结果。停止参考限位检查失败或收敛超时会进入 `FAULT`，控制循环持续发布零力矩。查看 `/osc_torque_debug` 可对照前三个限幅前力矩和后三个发布力矩。
 
+## OSC 力矩计算模式
+
+[`OSCControlCore`](three_link_arm_kinematics/osc_control_core.py) 默认使用 `A_strict`，将各关节的参考力矩裁剪到配置上限。直接调用 Python 接口时，可用 `OSCControlCore(control_mode="D_qp")` 选择[总力矩 QP 求解器](three_link_arm_kinematics/osc_torque_qp.py)，需要 NumPy、SciPy 和 OSQP。当前在线动作服务使用默认模式。
+
+`calculate()` 的结果中，`raw` 和 `torque` 分别是参考力矩和输出力矩，`strategy` 标记本次计算采用的策略。D 模式先尝试直接使用可行参考力矩（`nominal`），再尝试满足任务加速度等式和力矩上限的解（`hard`）。若求解器判定硬约束问题不可行，则保留力矩上限并最小化任务误差（`soft`）。可用 `accel_error` 查看任务残差，用 `torque_margin` 查看各关节中最小的剩余力矩余量。
+
 ## 计算模块与实验
 
 | 文件或目录 | 内容 |

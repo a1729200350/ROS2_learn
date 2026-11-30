@@ -463,6 +463,8 @@ ros2 control list_controllers
 
 客户端应在服务就绪且 `effort_controller` 为 `active` 后，向上述端点发送 `control_msgs/action/FollowJointTrajectory` 目标。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。目标格式、取消请求和停止结果见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
 
+在 Gazebo 中使用 MoveIt 规划并交给 OSC 执行时，启动上述动作服务，再分别启动 `move_group_osc.launch.py` 和使用仿真时间的 RViz。已有轨迹 ZIP 也可先在本地预览关节、时长和端点。见 [MoveIt 启动说明](src/three_link_arm_moveit_config/README.md#通过-osc-执行-moveit-规划)和[轨迹发送工具](src/three_link_arm_moveit_config/tools/README.md#预览和发送轨迹-zip)。
+
 ## 测试
 
 ```bash

@@ -1,9 +1,19 @@
 import numpy as np
+import time
 from .operational_space_controller import OperationalSpaceController
 from .operational_space_dynamics import OperationalSpaceDynamics
 
 class OSCControlCore:
-  def __init__(self, kp=(10.0, 10.0), kd=(4.43, 4.43), gravity=9.8, posture_kp=1.0, posture_kd=0.5, torque_limit=(10.0, 10.0, 10.0)):
+  def __init__(
+    self,
+    kp=(10.0, 10.0),
+    kd=(4.43, 4.43),
+    gravity=9.8,
+    posture_kp=1.0,
+    posture_kd=0.5,
+    torque_limit=(10.0, 10.0, 10.0),
+    control_mode="A_strict",
+):
     self.controller = OperationalSpaceController(kp=tuple(kp), kd=tuple(kd))
     self.osc = OperationalSpaceDynamics()
     self.osc.dynamics.g = gravity
@@ -12,6 +22,14 @@ class OSCControlCore:
     self.torque_limit = np.asarray(torque_limit, dtype=float)
     if self.torque_limit.shape != (3,) or not np.all(np.isfinite(self.torque_limit)) or np.any(self.torque_limit <= 0):
       raise ValueError("力矩限制配置错误")
+        # 选择严格 OSC 裁剪或总力矩 QP
+    if control_mode not in ("A_strict", "D_qp"):
+      raise ValueError("未知 OSC 控制模式")
+    self.control_mode = control_mode
+    self.qp_solver = None
+    if self.control_mode == "D_qp":
+      from .osc_torque_qp import solve_total_torque_step
+      self.qp_solver = solve_total_torque_step
 
   # 根据关节参考与实际反馈计算 OSC 力矩
   def calculate(self, q, dq, qd, dqd, ddqd):
@@ -37,6 +55,31 @@ class OSCControlCore:
     raw = dyn["tau"] + N_T @ tau_0
     if not np.all(np.isfinite(raw)) or np.max(np.abs(raw)) > 100.0:
       raise ValueError("OSC 力矩异常")
-    torque = np.clip(raw, -self.torque_limit, self.torque_limit)
-    x = task_cmd["x"]
-    return {"raw": raw, "torque": torque, "xd": xd, "x": x, "sigma_min": sigma_min}
+    
+    # 总力矩任务动力学矩阵 D = J M^-1
+    D = np.linalg.solve(dyn["M"].T, J.T).T
+    # 完整动力学偏置
+    h = dyn["V"] + dyn["G"]
+    # 总力矩等式约束 D tau = b
+    b = task_cmd["x_ddot_command"] - dyn["J_dot"] @ dq + D @ h
+    qp_start = time.perf_counter()
+    if self.control_mode == "D_qp":
+      torque, strategy, accel_error = self.qp_solver(
+        D, b, raw, self.torque_limit,
+      )
+    else:
+      torque = np.clip(raw, -self.torque_limit, self.torque_limit)
+      strategy = "clip"
+      accel_error = np.linalg.norm(D @ torque - b)
+    qp_time_ms = (time.perf_counter() - qp_start) * 1000.0
+    return {
+      "raw": raw,
+      "torque": torque,
+      "xd": xd,
+      "x": task_cmd["x"],
+      "sigma_min": sigma_min,
+      "strategy": strategy,
+      "accel_error": accel_error,
+      "qp_time_ms": qp_time_ms,
+      "torque_margin": np.min(self.torque_limit - np.abs(torque)),
+    }

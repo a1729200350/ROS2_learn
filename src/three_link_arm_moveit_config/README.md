@@ -67,6 +67,20 @@ ros2 launch three_link_arm_moveit_config move_group_gazebo.launch.py
 
 它只创建一个 `move_group` 节点，不创建第二个 `controller_manager`，也不启动 Gazebo、RViz、状态广播器或 JTC。不要同时再启动普通 `move_group.launch.py`。描述包仍以 `--inactive` 加载 JTC，执行前必须经独立流程确认其为 `active`；单独启动此入口不会完成这一步。
 
+## 通过 OSC 执行 MoveIt 规划
+
+先启动[工作空间中的 Gazebo OSC 动作服务](../../README.md#14-通过-ros-2-action-在线执行-osc-轨迹)。在两个已加载工作空间环境的终端分别运行以下命令。
+
+```bash
+ros2 launch three_link_arm_moveit_config move_group_osc.launch.py
+```
+
+```bash
+ros2 launch three_link_arm_moveit_config moveit_rviz.launch.py use_sim_time:=true
+```
+
+[OSC 规划入口](launch/move_group_osc.launch.py)通过[控制器映射](config/moveit_controllers_osc.yaml)将三个关节的轨迹发往 `/osc_goal_probe/follow_joint_trajectory`。执行前确认 `/osc_ready` 返回就绪、`effort_controller` 已激活，且轨迹满足[动作服务的起点和终点要求](../three_link_arm_kinematics/README.md#在线轨迹动作服务)。RViz 的 `use_sim_time` 默认值为 `false`，上面的命令将它切换到 Gazebo 时钟。
+
 ## 与 Gazebo JTC 的关系及边界
 
 本节讨论 MoveIt 动作接口驱动 JTC。另一条文件轨迹路径使用 `three_link_arm_moveit_osc.launch.py`、`moveit_osc_effort_monitor` 和 effort 控制器，不通过 JTC，也不是新注册的 MoveIt 动作控制器。两条路径应分开运行。
