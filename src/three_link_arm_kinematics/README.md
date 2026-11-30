@@ -70,6 +70,7 @@ OSC 任务是平面末端 `[x, y]`，不控制末端姿态。直接逆解要求�
 | `/joint_states` | `sensor_msgs/msg/JointState` | 关节位置与速度输入，按关节名称读取 |
 | `/joint_effort_command` | `std_msgs/msg/Float64MultiArray` | 三关节限幅后的力矩指令；Gazebo launch 重映射到 `/effort_controller/commands` |
 | `/osc_tracking` | `std_msgs/msg/Float64MultiArray` | 同次控制计算得到的 16 个跟踪数值 |
+| `/osc_qp_debug` | `std_msgs/msg/Float64MultiArray` | 在线 D-QP 诊断：策略码、任务残差、最小力矩余量、求解耗时、迭代次数、原始/对偶残差及求解状态 |
 | `/osc_ready` | `std_srvs/srv/Trigger` | 自动激活前检查；不启动轨迹 |
 | `/osc_start` | `std_srvs/srv/Trigger` | 从保持状态启动当前模式的运动；同次运行不支持重新触发，周期往返无需重复调用 |
 
@@ -84,6 +85,22 @@ OSC 任务是平面末端 `[x, y]`，不控制末端姿态。直接逆解要求�
 | `7:10` | 关节位置 `q` | rad |
 | `10:13` | 关节速度 `q_dot` | rad/s |
 | `13:16` | 限幅后发布的力矩指令 `tau` | N·m |
+
+在线 D-QP 还发布独立的 `/osc_qp_debug`，避免改变已有六字段 `/osc_torque_debug` 和 16 字段 `/osc_tracking` 的兼容格式。其数组字段顺序为：
+
+| 索引 | 字段 | 说明 |
+| --- | --- | --- |
+| 0 | strategy_code | 0=传统裁剪（仅关闭 QP 时）；1=nominal；2=hard；3=soft |
+| 1 | accel_error | \\(\|D\\tau-b\|_2\\)，任务加速度等式残差 |
+| 2 | min_torque_margin | \\(\\min_i(\\tau_{max,i}-|\\tau_i|)\\)，最小力矩余量 [Nm] |
+| 3 | solve_time_ms | QP 求解器调用耗时 [ms]；nominal 快速路径为 0 |
+| 4 | iterations | 最后一次 OSQP 求解迭代次数 |
+| 5 | primal_residual | OSQP 原始约束残差 |
+| 6 | dual_residual | OSQP 对偶残差 |
+| 7 | solver_status_val | 最后一次 OSQP 状态码；nominal 为 0 |
+| 8 | hard_status_val | Hard QP 状态码；未运行为 0 |
+
+在线策略与离线 D_qp 一致：参考总力矩满足任务残差和力矩边界时采用 `nominal`；否则先求解硬任务 QP；只有 OSQP 明确报告原始问题不可行（状态码 3 或 4）时才降级到软任务 QP。其他求解失败会进入现有 FAULT 保护，不会静默裁剪。在线求解器在节点初始化时创建并在周期之间复用，使用热启动；QP 依赖通过 `setup.py` 和 `package.xml` 声明。
 
 最后三个字段不是原始需求力矩或传感器测量力矩。现有 CSV 记录器只接收 `/computed_torque_tracking`，不能直接用来记录 OSC 的 16 字段消息；OSC 录包与曲线见[实验记录](../../osc_records/README.md)。
 
