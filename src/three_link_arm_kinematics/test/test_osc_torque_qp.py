@@ -109,6 +109,7 @@ def test_rejects_invalid_torque_limit():
     with pytest.raises(ValueError):
         TotalTorqueQPSolver([1.0, 0.0, 1.0])
 
+
 def test_osc_core_returns_qp_control_at_hold_pose():
     core = OSCControlCore(torque_limit=(5.3, 5.3, 5.3))
     position = np.array([0.5, -0.8, 1.2])
