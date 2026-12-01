@@ -36,17 +36,15 @@ class TrajectorySampler:
   #实现在线采样函数
     # 根据当前轨迹时间计算期望状态
   def sample(self, t):
-    t = float(t)
-    if not np.isfinite(t) or t < self.t[0] or t > self.t[-1]:
+    t = np.asarray(t, dtype=float)
+    if t.ndim > 1 or not np.all(np.isfinite(t)) or np.any(t < self.t[0]) or np.any(t > self.t[-1]):
       raise ValueError("采样时间超出轨迹范围")
 
-    k = np.searchsorted(self.t, t, side="right") - 1
-    k = min(k, self.segment_count - 1)
-
+    k = np.minimum(np.searchsorted(self.t, t, side="right") - 1, self.segment_count - 1)
     h = self.t[k + 1] - self.t[k]
-    s = (t - self.t[k]) / h
-
-    a0, a1, a2, a3, a4, a5 = self.coefficients[k]
+    s = ((t - self.t[k]) / h)[..., None]
+    h = h[..., None]
+    a0, a1, a2, a3, a4, a5 = np.moveaxis(self.coefficients[k], -2, 0)
 
     q = (((((a5 * s + a4) * s + a3) * s + a2) * s + a1) * s + a0)
     dq = ((((5*a5 * s + 4*a4) * s + 3*a3) * s + 2*a2) * s + a1) / h

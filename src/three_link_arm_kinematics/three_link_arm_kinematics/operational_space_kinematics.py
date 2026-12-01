@@ -23,9 +23,9 @@ class OperationalSpaceKinematics:
   def jacobian(self, q):
     """返回平面平移雅可比矩阵 J(q)。"""
     q = np.asarray(q, dtype=float)
-    if q.shape != (3,):
-      raise ValueError(f'q must have shape (3,), got {q.shape}')
-    q1, q2, q3 = q
+    if q.ndim not in (1, 2) or q.shape[-1] != 3:
+      raise ValueError(f'q must have shape (3,) or (N, 3), got {q.shape}')
+    q1, q2, q3 = q.T
     q12 = q1 + q2
     q123 = q12 + q3
     J = np.array([
@@ -44,7 +44,7 @@ class OperationalSpaceKinematics:
         self.L3 * np.cos(q123),
       ],
     ])
-    return J
+    return J if q.ndim == 1 else np.moveaxis(J, 2, 0)
 
   def jacobian_dot(self, q, q_dot):
     """返回雅可比矩阵的时间导数 J_dot(q, q_dot)。"""

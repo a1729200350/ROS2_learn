@@ -461,7 +461,7 @@ ros2 service call /osc_ready std_srvs/srv/Trigger '{}'
 ros2 control list_controllers
 ```
 
-默认控制模式为 `A_strict`。如需启用总力矩 QP，在上述启动命令末尾添加 `control_mode:=D_qp`。首次发送 `control_msgs/action/FollowJointTrajectory` 目标前，确认 `/osc_ready` 返回就绪且 `effort_controller` 为 `active`。首次接管前若关节反馈中断超过 200 ms，服务会等待重新累计 20 条有效反馈。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。运行中可以发送新目标替换当前轨迹。交接条件、平滑停止与反馈超时的诊断字段见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
+默认控制模式为 `A_strict`。如需启用总力矩 QP，在上述启动命令末尾添加 `control_mode:=D_qp`。首次发送 `control_msgs/action/FollowJointTrajectory` 目标前，确认 `/osc_ready` 返回就绪且 `effort_controller` 为 `active`。首次接管前若关节反馈中断超过 200 ms，服务会等待重新累计 20 条有效反馈。启动文件将 OSC 力矩输出映射到 `/effort_controller/commands`。运行此入口时，每个力矩话题应只有一个指令源。服务接受目标前，会按 10 ms 间隔并在所有原始路点上检查参考姿态。任一采样点的雅可比最小奇异值低于 `0.005` 时，服务拒绝该目标。运行中可以发送新目标替换当前轨迹。交接条件、平滑停止与反馈超时的诊断字段见[动作服务说明](src/three_link_arm_kinematics/README.md#在线轨迹动作服务)。
 
 在 Gazebo 中使用 MoveIt 规划并交给 OSC 执行时，启动上述动作服务，再分别启动 `move_group_osc.launch.py` 和使用仿真时间的 RViz。已有轨迹 ZIP 也可先在本地预览关节、时长和端点。见 [MoveIt 启动说明](src/three_link_arm_moveit_config/README.md#通过-osc-执行-moveit-规划)和[轨迹发送工具](src/three_link_arm_moveit_config/tools/README.md#预览和发送轨迹-zip)。
 

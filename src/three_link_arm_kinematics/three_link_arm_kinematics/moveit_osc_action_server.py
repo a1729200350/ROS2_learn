@@ -46,6 +46,8 @@ class MoveItOSCActionServer(Node):
     self.goal_time_tolerance = 1.0
     self.finish_start_time = None
     # 平滑停止轨迹配置
+    self.braking_sample = None
+    self.braking_warning_sent = False
     self.stop_duration = 0.5
     self.stop_time_tolerance = 1.0
     self.stop_position_tolerance = 0.02
@@ -108,7 +110,8 @@ class MoveItOSCActionServer(Node):
       handle_accepted_callback=self.handle_accepted_callback,
     )
     self.get_logger().info("OSC Action Server 已启动")
-    self.create_timer(0.01, self.control_loop)
+    self.control_period = 0.01
+    self.create_timer(self.control_period, self.control_loop)
 
   #新增关节状态回调
     # 获取实际关节位置和速度
@@ -447,6 +450,29 @@ class MoveItOSCActionServer(Node):
       return f"{self.parser.joint_names[i]} 路径速度误差超限: {velocity_error[i]:.6f} rad/s"
     return None
 
+  def observe_braking_margin(self, elapsed, sigma):
+    """按实际姿态的近期变化估计到达奇异保护线的时间。"""
+    if self.braking_warning_sent:
+      return
+    if self.braking_sample is None:
+      self.braking_sample = (elapsed, sigma)
+      return
+    old_time, old_sigma = self.braking_sample
+    dt = elapsed - old_time
+    if dt < 0.1 - 1e-9:
+      return
+    self.braking_sample = (elapsed, sigma)
+    closing_rate = (old_sigma - sigma) / dt
+    if closing_rate <= 0:
+      return
+    eta = (sigma - self.core.MIN_TASK_SIGMA) / closing_rate
+    if 0 <= eta <= self.stop_duration:
+      self.braking_warning_sent = True
+      self.get_logger().warn(
+        f"制动余量观察：t={elapsed:.3f} s，sigma={sigma:.6f}，"
+        f"按当前趋势预计 {eta:.3f} s 到达奇异保护线"
+      )
+
   # 建立平滑停止轨迹
   def begin_stop(self, now, qd, dqd, ddqd, canceled, reason ,error_code=None):
     sampler = StopTrajectorySampler(qd, dqd, ddqd, duration=self.stop_duration)
@@ -473,7 +499,8 @@ class MoveItOSCActionServer(Node):
       self.get_logger().warn(f"拒绝 Goal: {reason}")
       return GoalResponse.REJECT
     try:
-      self.prepare_goal_request(goal_request,check_start=(self.state == "IDLE"))
+      sampler, _ = self.prepare_goal_request(goal_request, check_start=(self.state == "IDLE"))
+      self.core.check_reference_singularity(sampler, self.control_period)
     except ValueError as exc:
       self.get_logger().warn(f"拒绝 Goal: {exc}")
       return GoalResponse.REJECT
@@ -685,6 +712,8 @@ class MoveItOSCActionServer(Node):
       self.start_time = now
       self.last_log_time = -1.0
       self.last_feedback_time = -float("inf")
+      self.braking_sample = None
+      self.braking_warning_sent = False
       self.state = "EXECUTING"
       self.get_logger().info("Pending -> Active，开始 OSC 控制")
     try:
@@ -759,6 +788,8 @@ class MoveItOSCActionServer(Node):
     msg = Float64MultiArray()
     msg.data = tracking.tolist()
     self.tracking_pub.publish(msg)
+    if self.state == "EXECUTING":
+      self.observe_braking_margin(elapsed, result["sigma_min"])
     # 轨迹执行与终点保持期间发布反馈
     if self.state in ("EXECUTING", "FINISHING", "STOPPING"):
       self.publish_feedback(elapsed, qd, dqd, ddqd, q, dq)
