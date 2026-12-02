@@ -8,7 +8,7 @@ MoveIt 轨迹采集、转换、插值及文件轨迹 OSC 的录包分析位于�
 
 ## 控制器与 OSC 输出监视
 
-原 OSC、MoveIt 文件轨迹 OSC 和在线动作服务的 Gazebo 入口都会启动[独立监视器](osc_controller_state_watch.py)。监视器观察 `effort_controller` 的状态以及 `/osc_torque_debug` 的消息到达时间，触发故障后主动请求暂停仿真。
+经典 OSC、MoveIt 文件轨迹 OSC 和在线动作服务的 Gazebo 入口都会启动[独立监视节点](../src/three_link_arm_kinematics/three_link_arm_kinematics/osc_controller_state_watch.py)。它观察 `effort_controller` 状态和 `/osc_torque_debug` 消息，故障时请求暂停仿真。
 
 | 监视条件 | 当前行为 |
 | --- | --- |
@@ -19,13 +19,13 @@ MoveIt 轨迹采集、转换、插值及文件轨迹 OSC 的录包分析位于�
 
 控制器状态来自 `/controller_manager/activity`（`ControllerManagerActivity`），采用可靠、瞬态本地、深度为 1 的 QoS。力矩消息类型为 `Float64MultiArray`，须恰好含六个有限数值，前三项为原始力矩，后三项为最终输出。长度有误或含 NaN、无穷大的消息会被忽略。监视器每 0.05 s 用单调时钟检查是否超时。
 
-在线动作服务在正常控制和关节空间应急制动期间均发布这六项数据。`three_link_arm_gazebo.launch.py` 和 `three_link_arm_moveit_osc.launch.py` 启动的控制节点目前都没有发布 `/osc_torque_debug`。单独运行这两个入口中的任一个，即使 `/osc_tracking` 正常，监视器在激活超过 2 s 后仍会请求暂停仿真。
+三种控制节点都按相同顺序发布这六项力矩数据。在线动作服务在关节空间应急制动期间也会继续发布。
 
 故障只触发一次，后台线程先请求 `/world/empty/control` 的 `pause: true`，成功后读取 `/world/empty/stats` 确认 `paused: true`。“接受暂停请求”与“确认已暂停”是不同日志；失败或超时会报告错误。脚本不发布零力矩、不自动重启控制器，也不自动恢复世界。
 
 路径与环境限制：
 
-- launch 固定用 `/usr/bin/python3` 执行 `~/ros2_ws/scripts/osc_controller_state_watch.py`，不会改用虚拟环境的 Python。
+- 监视节点随 `three_link_arm_kinematics` 安装，公共启动流程将其 `use_sim_time` 设为 `false`。
 - 需要已加载的 ROS 2 环境、`rclpy`、`std_msgs`、`controller_manager_msgs` 和可用的 `gz` 命令。
 - 服务与状态话题固定针对 `empty` 世界；更换世界名后不能直接假定监视器仍有效。
 

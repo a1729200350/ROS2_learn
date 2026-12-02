@@ -94,6 +94,7 @@ class OperationalSpaceControlMonitor(Node):
     self.create_subscription(JointState,"/joint_states", self.joint_state_callback,10,)
     self.tau_pub = self.create_publisher(Float64MultiArray,"/joint_effort_command", 10,)
     self.tracking_pub = self.create_publisher( Float64MultiArray,"/osc_tracking",10,)
+    self.torque_debug_pub = self.create_publisher(Float64MultiArray, "/osc_torque_debug", 10)
     self.timer = self.create_timer(0.01, self.control_loop,)
     self.create_service( Trigger,"/osc_start",self.start_trajectory_callback,)
     self.create_service(Trigger,"/osc_ready", self.osc_ready_callback,)
@@ -290,6 +291,10 @@ class OperationalSpaceControlMonitor(Node):
       # 记录最近一次正常发布的力矩，供就绪检查使用
     self.last_valid_effort = tau_total.copy()
     self.last_valid_effort_time = time.monotonic()
+    # 发布原始需求力矩与最终指令力矩
+    torque_debug = Float64MultiArray()
+    torque_debug.data = np.concatenate( [tau_raw, tau_total]).tolist()
+    self.torque_debug_pub.publish(torque_debug)
 
     # 当前末端误差
     x = command["x"]

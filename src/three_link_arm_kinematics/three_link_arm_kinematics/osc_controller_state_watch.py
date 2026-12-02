@@ -14,15 +14,15 @@ class ControllerStateWatch(Node):
     self.seen_active = False
     self.fault = False
     self.last_state = None
-    # OSC 控制循环活跃监控
-    self.last_tracking_time = None
+    # 监控有效力矩诊断的发布状态
+    self.last_torque_debug_time = None
     self.active_since = None
-    self.tracking_timeout = 0.5
+    self.torque_debug_timeout = 0.5
     self.startup_grace = 2.0
-    # 订阅 OSC 输出
-    self.create_subscription(Float64MultiArray,"/osc_torque_debug",self.tracking_callback, 10,)
+     # 订阅限幅前后的力矩诊断
+    self.create_subscription(Float64MultiArray,"/osc_torque_debug",self.torque_debug_callback, 10,)
     # 每 50ms 检查一次
-    self.create_timer( 0.05,self.check_tracking_timeout,)
+    self.create_timer( 0.05,self.check_torque_debug_timeout,)
     qos = QoSProfile(
       depth=1,
       reliability=ReliabilityPolicy.RELIABLE,
@@ -57,7 +57,7 @@ class ControllerStateWatch(Node):
         self.get_logger().info(f"WAITING: 当前状态={state}")
       return
 
-      # 只有曾经 active，后来失去 active，才判定故障
+    # 只有曾经 active，后来失去 active，才判定故障
     if state != "active":
       self.trigger_fault(f"控制器接管后失效，当前状态={state}")
 
@@ -103,7 +103,7 @@ class ControllerStateWatch(Node):
     except (subprocess.TimeoutExpired, OSError) as exc:
       self.get_logger().error(f"Gazebo 暂停操作异常: {exc}")
 
-  def tracking_callback(self, msg):
+  def torque_debug_callback(self, msg):
     """记录最近收到有效力矩调试消息的时间。"""
     # 前3项为原始力矩，后3项为最终输出力矩
     if len(msg.data) != 6:
@@ -111,7 +111,7 @@ class ControllerStateWatch(Node):
     # 非有限数据不能作为有效控制输出
     if not all(math.isfinite(v) for v in msg.data):
       return
-    self.last_tracking_time = time.monotonic()
+    self.last_torque_debug_time = time.monotonic()
 
   def trigger_fault(self, reason):
     """统一的故障锁定和暂停入口。"""
@@ -121,21 +121,20 @@ class ControllerStateWatch(Node):
     self.get_logger().error(f"FAULT: {reason}")
     threading.Thread(target=self.pause_gazebo,daemon=True,).start()
 
-  def check_tracking_timeout(self):
-    """只在控制器接管后监控 OSC 输出超时。"""
+  def check_torque_debug_timeout(self):
+    """在力矩控制器接管后监控有效力矩诊断。"""
     if self.fault or not self.seen_active:
       return
     now = time.monotonic()
-
-    # 尚未收到第一条 OSC 消息
-    if self.last_tracking_time is None:
+    # 等待第一条有效力矩诊断
+    if self.last_torque_debug_time is None:
       if now - self.active_since > self.startup_grace:
-        self.trigger_fault("控制器已激活，但 OSC 未开始发布 tracking")
+        self.trigger_fault("控制器已激活，但未收到有效 OSC 力矩诊断")
       return
-    # 已收到过消息，检查是否中断
-    age = now - self.last_tracking_time
-    if age > self.tracking_timeout:
-      self.trigger_fault(f"OSC 控制输出超时: {age * 1000:.1f} ms")
+    # 检查正常力矩诊断是否中断
+    age = now - self.last_torque_debug_time
+    if age > self.torque_debug_timeout:
+      self.trigger_fault(f"OSC 力矩诊断超时: {age * 1000:.1f} ms")
 
 def main():
   rclpy.init()

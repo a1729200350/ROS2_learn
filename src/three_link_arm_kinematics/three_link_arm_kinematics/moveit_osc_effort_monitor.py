@@ -75,6 +75,7 @@ class MoveItOSCEffortMonitor(Node):
     self.create_subscription( ControllerManagerActivity,"/controller_manager/activity", self.on_controller_activity, activity_qos,)
     self.tau_pub = self.create_publisher( Float64MultiArray, "/joint_effort_command", 10,)
     self.tracking_pub = self.create_publisher( Float64MultiArray,"/osc_tracking", 10,)
+    self.torque_debug_pub = self.create_publisher(Float64MultiArray, "/osc_torque_debug", 10)
     self.create_service(Trigger, "/osc_ready", self.on_ready)
     self.create_service(Trigger, "/osc_start", self.on_start)
     self.create_timer(0.01, self.control_loop)
@@ -163,8 +164,8 @@ class MoveItOSCEffortMonitor(Node):
       self.failed = True
       self.get_logger().error( f"OSC FAULT: {reason}" )
     self.publish_torque(np.zeros(3))
-    # 故障时停止发布 tracking
-    # 原 watchdog 会在 active 后检测超时并请求暂停 Gazebo
+    # 故障时仅输出零力矩，不再发布有效力矩诊断
+    # watchdog 检测到诊断中断后请求暂停 Gazebo
 
   def control_loop(self):
     if self.failed:
@@ -231,8 +232,12 @@ class MoveItOSCEffortMonitor(Node):
     self.publish_torque(torque)
     self.last_raw_effort = raw.copy()
     self.last_effort_wall = time.monotonic()
+    # 发布原始需求力矩与最终指令力矩
+    torque_debug = Float64MultiArray()
+    torque_debug.data = np.concatenate([raw, torque]).tolist()
+    self.torque_debug_pub.publish(torque_debug)
 
-    # 与原有OSC日志/看门狗格式保持一致
+    # 发布轨迹跟踪数据，供离线误差分析使用
     x = task_cmd["x"]
     tracking = np.concatenate([ [elapsed], xd, x, xd - x, q, dq, torque,])
     msg = Float64MultiArray()

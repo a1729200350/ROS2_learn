@@ -18,7 +18,6 @@ from .stop_trajectory_sampler import StopTrajectorySampler
 from .stop_trajectory_search import StopTrajectorySearch
 from .joint_emergency_brake import JointEmergencyBrake
 
-#创建 Action Server 类
 class MoveItOSCActionServer(Node):
   def __init__(self):
     super().__init__("moveit_osc_action_server")
@@ -167,7 +166,6 @@ class MoveItOSCActionServer(Node):
     self.create_timer(self.control_period, self.control_loop)
 
   #新增关节状态回调
-    # 获取实际关节位置和速度
   def on_joint_state(self, msg):
     names = ("joint1", "joint2", "joint3")
     if not all(name in msg.name for name in names):
@@ -207,8 +205,7 @@ class MoveItOSCActionServer(Node):
     if was_active and not active:
       self.fault("effort_controller 意外停止")
 
-  #新增就绪检查与故障处理
-      # 检查控制器是否具备执行条件
+  # 检查控制器是否具备执行条件
   def check_ready(self):
     now = time.monotonic()
     # 故障状态必须明确报告，不能当作普通忙碌状态
@@ -249,7 +246,7 @@ class MoveItOSCActionServer(Node):
       if np.any(np.abs(self.last_commanded_torque) > self.core.torque_limit + 1e-5):
         return "最终输出力矩超限"
     else:
-      # A_strict 保留原来的检查逻辑
+      # A_strict 检查未经限幅的需求力矩
       if self.last_raw_effort is None or np.any(
           np.abs(self.last_raw_effort) > self.core.torque_limit
       ):
@@ -262,8 +259,7 @@ class MoveItOSCActionServer(Node):
     response.message = reason or "OSC 已就绪"
     return response
 
-  #验证与上下文管理函数
-    # 检查新 Goal 的硬件与反馈条件，允许当前机械臂正在运动
+  # 检查新 Goal 的硬件与反馈条件，允许当前机械臂正在运动
   def check_goal_ready(self):
     if self.state in self.emergency_states:
       return "当前处于应急制动锁定状态"
@@ -441,7 +437,7 @@ class MoveItOSCActionServer(Node):
     self.active_goal_handle.publish_feedback(feedback)
     self.last_feedback_time = elapsed
   
-  # 沿用原 Gazebo 实验的故障保护策略
+  # 检查反馈超时及控制周期异常
   def fault(self, reason):
     if self.state != "FAULT":
       now_wall = time.monotonic()
@@ -476,8 +472,7 @@ class MoveItOSCActionServer(Node):
       self.pending_context = None
       self.resolve_goal_context(pending, outcome.copy())
 
-  #新增容差解析函数
-    # 解析客户端指定的逐关节容差
+  # 解析客户端指定的逐关节容差
   def parse_tolerance(self, tolerances, default_position, default_velocity):
     position = default_position.copy()
     velocity = default_velocity.copy()
@@ -503,8 +498,7 @@ class MoveItOSCActionServer(Node):
 
     return position, velocity
 
-  #新增路径误差检查函数
-    # 检查当前周期的路径跟踪误差
+  # 检查当前周期的路径跟踪误差
   def check_path_tolerance(self, qd, dqd, q, dq):
     position_error = np.abs(qd - q)
     velocity_error = np.abs(dqd - dq)
@@ -561,9 +555,7 @@ class MoveItOSCActionServer(Node):
       hit_time = float( self.stopping_prediction_times[hits[0]])
     return sigma_pred, hit_time
 
-
-  #新增应急制动入口
-    # 进入独立关节空间应急制动
+  # 进入独立关节空间应急制动
   def enter_emergency(self, now, reason):
     self.state = "EMERGENCY_BRAKING"
     self.emergency_start_time = now
@@ -655,7 +647,7 @@ class MoveItOSCActionServer(Node):
     self.last_raw_effort = raw.copy()
     self.last_commanded_torque = torque.copy()
     self.last_effort_wall = time.monotonic()
-    # 保留原来的力矩调试话题
+    # 发布应急制动的原始及最终指令力矩
     torque_debug = Float64MultiArray()
     torque_debug.data = np.concatenate(
       [raw, torque]
@@ -738,10 +730,10 @@ class MoveItOSCActionServer(Node):
   # 建立平滑停止轨迹，并返回 STOPPING 当拍参考状态
   def begin_stop(self, now, qd, dqd, ddqd,canceled, reason, error_code=None):
     if self.experimental_adaptive_stop:
-      # 使用实测状态作为停止轨迹初始状态
-      # 初始加速度采用此前实验的B方案
+      # 使用实测位置和速度建立停止轨迹
       q0 = self.q.copy()
       dq0 = self.dq.copy()
+      # 当前无可靠的实际加速度反馈，采用零初始加速度
       ddq0 = np.zeros(3)
       result = self.stop_search.search( q0, dq0, ddq0, budget_ms=self.stop_search_budget_ms)
       status = result["status"]
@@ -759,12 +751,11 @@ class MoveItOSCActionServer(Node):
           f"peak_tau={result['peak_tau'].round(6)}"
         )
       else:
-        # 无可行候选或搜索超时
-        # 不直接触发普通FAULT
+        # 搜索失败时切换至关节空间应急制动
         self.enter_emergency( now, f"{reason}; {status}; " f"{result.get('reason', '')}")
         return q0, dq0, ddq0
     else:
-      # 保留原固定时间停止方式
+      # 根据当前参考状态生成固定时长停止轨迹
       sampler = StopTrajectorySampler( qd, dqd, ddqd, duration=self.stop_duration)
       sampler.validate_limits()
     self.stop_sampler = sampler
@@ -787,7 +778,7 @@ class MoveItOSCActionServer(Node):
     self.stop_transition_reason = reason
     self.stop_transition_pending = True
     self.state = "STOPPING"
-    # 关键：立即取得停止轨迹第0秒参考
+    # 本控制周期立即切换至停止轨迹起点
     q_stop_ref, dq_stop_ref, ddq_stop_ref = (
       self.stop_sampler.sample(0.0)
     )
@@ -800,7 +791,6 @@ class MoveItOSCActionServer(Node):
     )
     return q_stop_ref, dq_stop_ref, ddq_stop_ref
 
-  #编写 Goal 接收回调
   def goal_callback(self, goal_request):
     reason = self.check_ready() if self.state == "IDLE" else self.check_goal_ready()
     if reason is not None:
@@ -814,7 +804,6 @@ class MoveItOSCActionServer(Node):
       return GoalResponse.REJECT
     return GoalResponse.ACCEPT
 
-  #编写 Goal 接受回调
   def handle_accepted_callback(self, goal_handle):
     try:
       check_start = (self.active_context is None and self.state == "IDLE")
@@ -898,7 +887,6 @@ class MoveItOSCActionServer(Node):
       self.get_logger().info("新 Goal 已进入 Pending，等待当前任务安全停止")
     goal_handle.execute()
 
-  #编写执行回调
   async def execute_callback(self, goal_handle):
     ctx = self.goal_contexts.get(id(goal_handle))
     if ctx is None:
@@ -939,7 +927,7 @@ class MoveItOSCActionServer(Node):
         now_wall - self.last_control_loop_wall
       ) * 1000.0
     self.last_control_loop_wall = now_wall
-    # FAULT 状态保持原来的零力矩保护
+    # 故障锁定后持续输出零力矩
     if self.state == "FAULT":
       self.publish_torque(np.zeros(3))
       return
@@ -1049,8 +1037,7 @@ class MoveItOSCActionServer(Node):
       else:
         qd = self.hold_q.copy()
         dqd, ddqd = np.zeros(3), np.zeros(3)
-      # Cancel 请求优先于路径容差判断
-      # 客户端主动 Cancel 优先级最高
+      # 优先处理客户端取消请求
       if self.state in ("PREPARING", "EXECUTING", "FINISHING") and self.active_goal_handle is not None and self.active_goal_handle.is_cancel_requested and not self.execution_future.done():
         if self.start_time is None:
           self.start_time = now
@@ -1063,7 +1050,6 @@ class MoveItOSCActionServer(Node):
         # 路径容差及主动制动检查
       elif ( self.state == "EXECUTING" and elapsed < self.active_sampler.duration):
         path_failure = self.check_path_tolerance( qd, dqd, q, dq)
-        # 保留原有路径容差保护
         if path_failure is not None:
           qd, dqd, ddqd = self.begin_stop( now, qd, dqd, ddqd, False, path_failure)
         # 主动预测奇异区域制动余量
@@ -1084,7 +1070,6 @@ class MoveItOSCActionServer(Node):
             )
             self.get_logger().warn(reason)
             qd, dqd, ddqd = self.begin_stop( now, qd, dqd, ddqd, False, reason, error_code=-100)
-      # 调用 OSC 控制算法
       # begin_stop()可能在本拍切换至应急制动
       if self.state in self.emergency_states:
         self.emergency_control_step(now, q, dq)
@@ -1110,7 +1095,7 @@ class MoveItOSCActionServer(Node):
       # 记录核心计算开始时刻
       core_begin_sim_ns = (self.get_clock().now().nanoseconds)
       core_begin_wall = time.monotonic()
-      # 原有OSC核心计算耗时统计
+      # 统计核心计算耗时
       core_start = time.perf_counter()
       result = self.core.calculate( q, dq, qd, dqd, ddqd)
       core_time_ms = ( time.perf_counter() - core_start) * 1000.0
@@ -1183,7 +1168,7 @@ class MoveItOSCActionServer(Node):
       float(core_time_ms),]
     self.qp_debug_pub.publish(qp_debug)
 
-    # 保持原有 tracking 数据格式
+    # 发布轨迹跟踪诊断
     xd, x = result["xd"], result["x"]
     tracking = np.concatenate([[elapsed], xd, x, xd - x, q, dq, torque])
     msg = Float64MultiArray()
@@ -1237,7 +1222,6 @@ class MoveItOSCActionServer(Node):
     # 轨迹执行与终点保持期间发布反馈
     if self.state in ("EXECUTING", "FINISHING", "STOPPING"):
       self.publish_feedback(elapsed, qd, dqd, ddqd, q, dq)
-    #判断机械臂是否真正停止
     # 停止轨迹执行与收敛检查
     if self.state == "STOPPING":
       self.stop_peak_raw = np.maximum(self.stop_peak_raw, np.abs(result["raw"]))
@@ -1289,8 +1273,7 @@ class MoveItOSCActionServer(Node):
           })
         self.get_logger().error("终点容差超时，Action 执行失败")
 
-  #编写取消回调
-    # 接收当前任务的取消请求
+  # 接收当前任务的取消请求
   def cancel_callback(self, goal_handle):
     # Pending Goal 可以独立取消
     if self.pending_context is not None and goal_handle is self.pending_context["handle"]:
@@ -1306,7 +1289,6 @@ class MoveItOSCActionServer(Node):
     self.get_logger().info("接受 Active Goal Cancel 请求")
     return CancelResponse.ACCEPT
 
-#编写主函数
 def main(args=None):
   rclpy.init(args=args)
   node = MoveItOSCActionServer()

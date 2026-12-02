@@ -72,7 +72,7 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 自动激活不会自动启动轨迹。此 launch 已包含 OSC，不应再运行第二个力矩控制节点或独立的 `joint_dynamics_simulator`。
 
-独立监视器随 launch 启动，使用 `/usr/bin/python3` 执行固定路径 `~/ros2_ws/scripts/osc_controller_state_watch.py`。它的暂停服务与状态检查固定针对 `empty` 世界；工作空间位置和世界名称不同会影响行为。依赖、故障条件及副作用见[脚本说明](../../scripts/README.md)。
+三种 Gazebo OSC 入口通过[公共启动模块](launch/osc_gazebo_common.py)加载模型、桥接 `/clock`，并在前一步成功后依次启动状态广播器、加载力矩控制器、启动对应 OSC 节点和自动激活器。监视器作为 `three_link_arm_kinematics` 的节点启动，使用墙钟检查输出。见[监视节点说明](../../scripts/README.md#控制器与-osc-输出监视)。
 
 ## 独立 Gazebo JTC 实验
 
@@ -101,10 +101,10 @@ ros2 launch three_link_arm_description three_link_arm_moveit_osc.launch.py \
 
 模型生成、状态广播器、未激活 effort 控制器按成功退出事件顺序启动，随后运行 `moveit_osc_effort_monitor` 与 `osc_auto_activator`。监视器也由 launch 启动。控制节点使用仿真时间，将 `/joint_effort_command` 重映射到 `/effort_controller/commands`。
 
-此 launch 显式传入任务增益 `[10,10]` / `[4.43,4.43]`、重力 `9.8`、姿态增益 `1.0` / `0.5` 和逐关节 `10 N·m` 限幅。源码虽定义了 OSC YAML 路径变量，但没有实际加载该文件；修改 `osc_params.yaml` 不会自动改变此入口参数。
+此入口直接设置任务增益 `[10, 10]` / `[4.43, 4.43]`、重力 `9.8`、姿态增益 `1.0` / `0.5` 和逐关节 `10 N·m` 限幅。
 
 复用的 effort 控制器 YAML 当前将管理器更新率设为 `200 Hz`；文件驱动 OSC 节点定时周期仍为 `0.01 s`（`100 Hz`），参考文件的 100 Hz 采样又是另一层，不应把三者视作同一实测频率。
 
 就绪后自动激活 effort 控制器，轨迹仍需手动 `/osc_start`。逐关节起点偏差须不超过 `0.02 rad`。控制逻辑见[节点说明](../three_link_arm_kinematics/README.md#moveit-文件轨迹-osc)，文件生成见[轨迹工具](../three_link_arm_moveit_config/tools/README.md)。
 
-与其他 Gazebo 入口共用世界、话题和服务名，应分开运行。监视器仍依赖 `~/ros2_ws/scripts/osc_controller_state_watch.py` 与 `empty` 世界。静态配置和已有录包不等于对任意新轨迹的闭环或硬件验收。
+此入口与其他 Gazebo 实验共用世界、话题和服务名，应分开运行。监视器通过 `empty` 世界的控制服务请求暂停。

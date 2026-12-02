@@ -66,7 +66,7 @@ git clone git@github.com:a1729200350/ROS2_learn.git ros2_ws
 cd ros2_ws
 ```
 
-当前 OSC Gazebo 启动文件通过固定路径 `~/ros2_ws/scripts/osc_controller_state_watch.py` 启动监视脚本，两个绘图脚本也分别固定读取 `~/ros2_ws/osc_records/baseline_01` 和 `periodic_01`，因此上面的目录名称与位置有实际意义。已有工作空间不必重新克隆；使用其他路径时需先核对这些路径假设。新克隆不含这两组原始 MCAP，绘图前须按[实验数据管理](#实验数据管理)补齐录包。
+两个绘图脚本默认从 `~/ros2_ws/osc_records/baseline_01` 和 `periodic_01` 读取录包。新克隆需要先按[实验数据管理](#实验数据管理)补齐相应的 MCAP。
 
 首次使用 `rosdep` 时，需要先完成系统级初始化：
 
@@ -390,7 +390,7 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 此启动文件已包含 OSC 节点及控制器启动流程，不需要再单独启动第 9 节的独立动力学仿真器或第二个 OSC 节点。源码中的启动顺序和就绪门槛不等于运行结果，是否成功激活仍需以本次日志和控制器状态为准。
 
-此入口还会启动独立监视器。监视器观察到 `effort_controller` 激活后，若一直收不到有效的 `/osc_torque_debug`，超过 2 s 就会请求暂停 Gazebo 的 `empty` 世界。本节的 OSC 节点发布 `/osc_tracking`，目前没有发布监视器要求的六项力矩数据。因此，即使能看到跟踪曲线，单独运行此入口也会触发上述超时。其余触发条件及暂停结果的核对方法见[监视脚本说明](scripts/README.md#控制器与-osc-输出监视)。
+三个 Gazebo OSC 入口共用启动流程，并从 `three_link_arm_kinematics` 启动 `osc_controller_state_watch`。经典 OSC、NPZ 回放和在线动作服务都发布 `/osc_torque_debug`，前三项是原始力矩，后三项是最终指令。控制器激活后一直收不到有效消息超过 2 s，或已收到的有效消息中断超过 0.5 s，监视器会请求暂停 `empty` 世界。见[监视节点说明](scripts/README.md#控制器与-osc-输出监视)。
 
 ### 11. 独立 Gazebo JTC 与 MoveIt 配置
 
@@ -465,7 +465,7 @@ ros2 control list_controllers
 
 默认使用 0.5 s 固定停止轨迹。要在 Gazebo 中试验自适应制动，在本节的启动命令末尾添加 `experimental_adaptive_stop:=true`。取消、目标替换或路径超限触发停止时，服务会搜索可行的停止时长。找不到候选或搜索超时时，服务切换到独立的关节空间应急制动，并锁定新目标。见[自适应停止与应急状态](src/three_link_arm_kinematics/README.md#自适应停止与应急状态)。
 
-在 Gazebo 中使用 MoveIt 规划并交给 OSC 执行时，启动上述动作服务，再分别启动 `move_group_osc.launch.py` 和使用仿真时间的 RViz。已有轨迹 ZIP 也可先在本地预览关节、时长和端点。见 [MoveIt 启动说明](src/three_link_arm_moveit_config/README.md#通过-osc-执行-moveit-规划)和[轨迹发送工具](src/three_link_arm_moveit_config/tools/README.md#预览和发送轨迹-zip)。
+在 Gazebo 中使用 MoveIt 规划并交给 OSC 执行时，启动上述动作服务，再分别启动 `move_group_osc.launch.py` 和使用仿真时间的 RViz。轨迹工具支持预览已有 ZIP，或通过 `--joint-goal Q1 Q2 Q3` 请求规划并验证三个关节的目标角度。加 `--send` 才会发送执行请求。见 [MoveIt 启动说明](src/three_link_arm_moveit_config/README.md#通过-osc-执行-moveit-规划)和[轨迹工具说明](src/three_link_arm_moveit_config/tools/README.md#按关节目标规划)。
 
 ## 测试
 
@@ -481,7 +481,6 @@ ros2_ws/
 ├── README.md
 ├── scripts/
 │   ├── README.md
-│   ├── osc_controller_state_watch.py
 │   ├── plot_osc_error.py
 │   ├── plot_osc_periodic.py
 │   └── analyze_moveit_jtc_bag.py

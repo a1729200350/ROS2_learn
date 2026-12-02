@@ -25,6 +25,18 @@ python3 src/three_link_arm_moveit_config/tools/send_moveit_osc_goal.py /path/to/
 
 默认只打印关节名称、点数、时长和端点数据。要执行时，在命令末尾加 `--send`。工具会清零历史时间戳、查询 `/osc_ready`，然后向 OSC 动作服务发送目标并等待结果。当前服务要求每个关节的末点速度绝对值不超过 `1e-8`，允许有限的非零末点加速度。工具保留 ZIP 中的端点数据，预览时可先核对这项要求。
 
+## 按关节目标规划
+
+先启动 Gazebo OSC 动作服务和 `move_group_osc.launch.py`。在加载环境的终端中，从工作空间根目录运行以下示例。三个数依次为 `joint1`、`joint2`、`joint3` 的目标角度，单位为 rad。
+
+```bash
+python3 src/three_link_arm_moveit_config/tools/send_moveit_osc_goal.py --joint-goal 0.5 -0.8 1.2
+```
+
+工具先查询 `/osc_ready`，再通过 `/plan_kinematic_path` 向 MoveIt 的 `arm` 规划组请求轨迹。原路径采样所得最小奇异值达到 `0.08` 时保留几何路径，按需延长运动时间。余量不足时，工具核对实测起点与规划起点，并确认关节接近静止，再优化路径和重新分配时间。
+
+最终验证按 1 ms 间隔及全部原始路点检查关节限位、奇异值和模型力矩，再按 50 ms 间隔及全部路点调用 `/check_state_validity` 检查碰撞。命令默认打印策略、时长、峰值力矩及验证结果。需要执行时在末尾加 `--send`。ZIP 文件和 `--joint-goal` 每次任选一种输入。
+
 ## 采集新规划
 
 在 ROS 2 环境中具备 `rclpy`、`moveit_msgs` 和 NumPy 后，从工作空间根目录启动：

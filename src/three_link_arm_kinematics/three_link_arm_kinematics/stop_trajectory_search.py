@@ -1,6 +1,6 @@
 import time
 import numpy as np
-from .stop_trajectory_sampler import StopTrajectorySampler
+from .stop_trajectory_sampler import (StopTrajectorySampler, evaluate_stop_polynomial)
 class StopTrajectorySearch:
   """自适应停止时间搜索与参考轨迹可行性检查。"""
   def __init__(self, model, kin, torque_limit=5.3):
@@ -14,10 +14,9 @@ class StopTrajectorySearch:
 
   # 批量停止轨迹采样
   def sample_batch(self, q0, dq0, ddq0, T, s):
-    q = (q0+ T*dq0*(s-s**3+0.5*s**4)+ T**2*ddq0*(0.5*s**2-2*s**3/3+0.25*s**4))
-    dq = (dq0*(1-3*s**2+2*s**3) + T*ddq0*(s-2*s**2+s**3))
-    ddq = (dq0/T*(-6*s+6*s**2) + ddq0*(1-4*s+3*s**2))
-    return q, dq, ddq
+    """批量采样不同停止时间对应的参考轨迹。"""
+
+    return evaluate_stop_polynomial( q0, dq0, ddq0, T, s)
 
   def inverse_dynamics_batch(self, q, dq, ddq):
     """复用动力学模型的批量逆动力学接口。"""

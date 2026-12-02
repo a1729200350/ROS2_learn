@@ -36,6 +36,7 @@ setup(
           'osc_auto_activator = three_link_arm_kinematics.osc_auto_activator:main',
           'moveit_osc_effort_monitor = three_link_arm_kinematics.moveit_osc_effort_monitor:main',
           'moveit_osc_action_server = three_link_arm_kinematics.moveit_osc_action_server:main',
+          'osc_controller_state_watch = three_link_arm_kinematics.osc_controller_state_watch:main',
         ],
     },
 )
