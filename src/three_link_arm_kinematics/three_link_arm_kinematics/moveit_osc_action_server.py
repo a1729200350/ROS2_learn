@@ -48,8 +48,18 @@ class MoveItOSCActionServer(Node):
     self.goal_time_tolerance = 1.0
     self.finish_start_time = None
     # 平滑停止轨迹配置
-    self.braking_sample = None
-    self.braking_warning_sent = False
+    # 主动制动实验开关
+    self.experimental_predictive_braking = True
+    # 奇异值趋势历史数据
+    self.braking_history = []
+    # 奇异值趋势估计窗口
+    self.braking_window = 0.1
+    # 额外制动时间余量
+    self.braking_reserve = 0.02
+    # STOPPING阶段独立预测保护
+    self.experimental_stopping_guard = True
+    # 预测未来30ms，每1ms采样一次
+    self.stopping_prediction_times = (np.arange(31, dtype=float) * 0.001)
     self.stop_duration = 0.5
     self.stop_time_tolerance = 1.0
     self.stop_position_tolerance = 0.02
@@ -108,6 +118,12 @@ class MoveItOSCActionServer(Node):
     self.dq = None
     self.hold_q = None
     self.last_joint_wall = None
+    # 关节反馈原始仿真时间戳
+    self.last_joint_stamp_ns = None
+    # 接收关节反馈时的仿真时间
+    self.last_joint_receive_sim_ns = None
+    # 有效关节反馈序号
+    self.joint_sample_seq = 0
     self.last_effort_wall = None
     self.last_raw_effort = None
     self.last_commanded_torque = None
@@ -133,6 +149,8 @@ class MoveItOSCActionServer(Node):
     self.tracking_pub = self.create_publisher(Float64MultiArray, "/osc_tracking", 10)
     self.torque_debug_pub = self.create_publisher(Float64MultiArray, "/osc_torque_debug", 10)
     self.qp_debug_pub = self.create_publisher(Float64MultiArray, "/osc_qp_debug", 10,)
+    # OSC控制链路时间诊断
+    self.timing_debug_pub = self.create_publisher(Float64MultiArray,"/osc_timing_debug",10,)
     self.create_service(Trigger, "/osc_ready", self.on_ready)
 
     self.action_server = ActionServer(
@@ -169,6 +187,12 @@ class MoveItOSCActionServer(Node):
       self.q = q
       self.dq = dq
       self.last_joint_wall = now_wall
+      # 保存该帧关节状态的原始采样时间
+      self.last_joint_stamp_ns = ( msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec)
+      # 保存接收到该帧时的仿真时钟
+      self.last_joint_receive_sim_ns = (self.get_clock().now().nanoseconds)
+      # 每接收一帧有效关节状态，序号增加
+      self.joint_sample_seq += 1
 
   # 获取 effort_controller 激活状态
   def on_controller_activity(self, msg):
@@ -494,28 +518,49 @@ class MoveItOSCActionServer(Node):
       return f"{self.parser.joint_names[i]} 路径速度误差超限: {velocity_error[i]:.6f} rad/s"
     return None
 
-  def observe_braking_margin(self, elapsed, sigma):
-    """按实际姿态的近期变化估计到达奇异保护线的时间。"""
-    if self.braking_warning_sent:
-      return
-    if self.braking_sample is None:
-      self.braking_sample = (elapsed, sigma)
-      return
-    old_time, old_sigma = self.braking_sample
+  #趋势观察函数
+  def predict_braking_margin(self, elapsed, sigma):
+    """使用滑动窗口估计到达奇异保护线的时间。"""
+    elapsed = float(elapsed)
+    sigma = float(sigma)
+    # 保存本拍奇异值
+    self.braking_history.append((elapsed, sigma))
+    # 寻找距离当前时刻至少100ms的历史状态
+    target = elapsed - self.braking_window
+    # 保留窗口边界之前最近的一个样本
+    while ( len(self.braking_history) >= 2 and self.braking_history[1][0] <= target + 1e-9):
+      self.braking_history.pop(0)
+    old_time, old_sigma = self.braking_history[0]
     dt = elapsed - old_time
-    if dt < 0.1 - 1e-9:
-      return
-    self.braking_sample = (elapsed, sigma)
+    # 历史数据不足
+    if dt < self.braking_window - 1e-9:
+      return None
+    # 奇异值下降速度
     closing_rate = (old_sigma - sigma) / dt
-    if closing_rate <= 0:
-      return
-    eta = (sigma - self.core.MIN_TASK_SIGMA) / closing_rate
-    if 0 <= eta <= self.stop_duration:
-      self.braking_warning_sent = True
-      self.get_logger().warn(
-        f"制动余量观察：t={elapsed:.3f} s，sigma={sigma:.6f}，"
-        f"按当前趋势预计 {eta:.3f} s 到达奇异保护线"
-      )
+    # 未向奇异区域接近
+    if closing_rate <= 0.0:
+      return None
+    # 预计到达奇异保护线的剩余时间
+    eta = ( sigma - self.core.MIN_TASK_SIGMA) / closing_rate
+    return float(eta)
+
+  def predict_stopping_sigma(self, q, dq):
+    """预测STOPPING阶段短时间内的奇异值风险。"""
+    # 根据当前关节速度预测未来关节位置
+    q_pred = (q[None, :] + self.stopping_prediction_times[:, None] * dq[None, :])
+    # 批量计算预测姿态的Jacobian
+    J_pred = ( self.core.controller.kinematics.jacobian( q_pred ))
+    # 获取各预测姿态的最小奇异值
+    sigma_all = np.linalg.svd( J_pred,compute_uv=False)[:, -1]
+    # 整个预测区间的最小奇异值
+    sigma_pred = float(np.min(sigma_all))
+    # 检查预计首次越过保护线的时刻
+    hits = np.flatnonzero( sigma_all <= self.core.MIN_TASK_SIGMA)
+    hit_time = None
+    if hits.size > 0:
+      hit_time = float( self.stopping_prediction_times[hits[0]])
+    return sigma_pred, hit_time
+
 
   #新增应急制动入口
     # 进入独立关节空间应急制动
@@ -936,7 +981,9 @@ class MoveItOSCActionServer(Node):
         f"{self.valid_joint_streak} 条连续有效反馈"
       )
 
-    now = self.get_clock().now().nanoseconds * 1e-9
+    # 本拍控制循环的仿真时间
+    control_sim_ns = self.get_clock().now().nanoseconds
+    now = control_sim_ns * 1e-9
     if now <= 0:
       return
     if self.last_sim is not None and now < self.last_sim:
@@ -944,6 +991,11 @@ class MoveItOSCActionServer(Node):
       return
     self.last_sim = now
     q, dq = self.q.copy(), self.dq.copy()
+    # 保存本拍实际使用的关节反馈信息
+    state_stamp_ns = self.last_joint_stamp_ns
+    state_receive_sim_ns = (self.last_joint_receive_sim_ns)
+    state_receive_wall = self.last_joint_wall
+    state_sample_seq = self.joint_sample_seq
     # 应急模式独立计算，不进入OSC
     if self.state in self.emergency_states:
       self.emergency_control_step(now, q, dq)
@@ -979,8 +1031,8 @@ class MoveItOSCActionServer(Node):
       self.start_time = now
       self.last_log_time = -1.0
       self.last_feedback_time = -float("inf")
-      self.braking_sample = None
-      self.braking_warning_sent = False
+      # 新轨迹重新建立奇异值趋势窗口
+      self.braking_history.clear()
       self.state = "EXECUTING"
       self.get_logger().info("Pending -> Active，开始 OSC 控制")
     try:
@@ -1008,20 +1060,60 @@ class MoveItOSCActionServer(Node):
       elif self.preempt_requested and self.pending_context is not None and self.state in ("EXECUTING", "FINISHING"):
         self.preempt_requested = False
         qd, dqd, ddqd = self.begin_stop(now, qd, dqd, ddqd, False, "被新 Goal 抢占",error_code=-100)
-      # 路径容差超限
-      elif self.state == "EXECUTING" and elapsed < self.active_sampler.duration:
-        path_failure = self.check_path_tolerance(qd, dqd, q, dq)
+        # 路径容差及主动制动检查
+      elif ( self.state == "EXECUTING" and elapsed < self.active_sampler.duration):
+        path_failure = self.check_path_tolerance( qd, dqd, q, dq)
+        # 保留原有路径容差保护
         if path_failure is not None:
-          qd, dqd, ddqd = self.begin_stop(now, qd, dqd, ddqd,False, path_failure)
+          qd, dqd, ddqd = self.begin_stop( now, qd, dqd, ddqd, False, path_failure)
+        # 主动预测奇异区域制动余量
+        elif ( self.experimental_adaptive_stop and self.experimental_predictive_braking):
+          J = self.core.controller.kinematics.jacobian(q)
+          sigma = float( np.linalg.svd( J, compute_uv=False )[-1])
+          eta = self.predict_braking_margin( elapsed, sigma)
+          # 当前参考停止时间加实验余量
+          horizon = ( self.stop_duration + self.braking_reserve)
+          # 尚未越过保护线，但预测制动余量不足
+          if ( eta is not None and 0.0 <= eta <= horizon):
+            reason = (
+              "奇异区域主动制动: "
+              f"t={elapsed:.3f}s, "
+              f"sigma={sigma:.6f}, "
+              f"ETA={eta:.6f}s, "
+              f"horizon={horizon:.3f}s"
+            )
+            self.get_logger().warn(reason)
+            qd, dqd, ddqd = self.begin_stop( now, qd, dqd, ddqd, False, reason, error_code=-100)
       # 调用 OSC 控制算法
       # begin_stop()可能在本拍切换至应急制动
       if self.state in self.emergency_states:
         self.emergency_control_step(now, q, dq)
         return
+      # STOPPING阶段独立奇异风险预测
+      if ( self.state == "STOPPING" and self.experimental_adaptive_stop and self.experimental_stopping_guard):
+        sigma_pred, hit_time = ( self.predict_stopping_sigma(q, dq))
+        # 预计即将越过奇异保护线
+        if sigma_pred <= self.core.MIN_TASK_SIGMA:
+          reason = (
+            "STOPPING 短时奇异风险: "
+            f"t={elapsed:.3f}s, "
+            f"sigma_pred={sigma_pred:.6f}, "
+            f"hit_time_ms={hit_time * 1000:.3f}"
+          )
+          # 停止当前任务空间制动
+          # 切换至独立关节空间应急制动
+          self.enter_emergency(now, reason)
+          # 本拍立即计算并发布应急力矩
+          self.emergency_control_step(now, q, dq)
+          return
       # 调用 OSC 控制算法并统计耗时
+      # 记录核心计算开始时刻
+      core_begin_sim_ns = (self.get_clock().now().nanoseconds)
+      core_begin_wall = time.monotonic()
+      # 原有OSC核心计算耗时统计
       core_start = time.perf_counter()
-      result = self.core.calculate(q, dq, qd, dqd, ddqd)
-      core_time_ms = (time.perf_counter() - core_start) * 1000.0
+      result = self.core.calculate( q, dq, qd, dqd, ddqd)
+      core_time_ms = ( time.perf_counter() - core_start) * 1000.0
       torque = result["torque"]
       if self.stop_transition_pending:
         if self.stop_transition_previous_torque is None:
@@ -1059,8 +1151,13 @@ class MoveItOSCActionServer(Node):
         self.stop_transition_reason = None
       self.fault(str(exc))
       return
+    # 记录力矩发布前的单调时间
+    publish_begin_wall = time.monotonic()
     # 发布力矩
     self.publish_torque(torque)
+    # 记录力矩发布返回时刻
+    publish_end_wall = time.monotonic()
+    publish_sim_ns = (self.get_clock().now().nanoseconds)
     self.last_raw_effort = result["raw"].copy()
     # 保存最终发送给控制器的力矩
     self.last_commanded_torque = torque.copy()
@@ -1092,8 +1189,51 @@ class MoveItOSCActionServer(Node):
     msg = Float64MultiArray()
     msg.data = tracking.tolist()
     self.tracking_pub.publish(msg)
-    if self.state == "EXECUTING":
-      self.observe_braking_margin(elapsed, result["sigma_min"])
+    # 当前控制状态编号
+    state_code = { "IDLE": 0, "PREPARING": 1, "EXECUTING": 2, "FINISHING": 3,  "STOPPING": 4,}
+    # 反馈状态年龄（仿真时钟）
+    state_age_core_ms = ( core_begin_sim_ns - state_stamp_ns) * 1e-6
+    state_age_publish_ms = ( publish_sim_ns - state_stamp_ns) * 1e-6
+    # 反馈接收到核心计算开始的等待时间
+    receive_to_core_ms = ( core_begin_wall - state_receive_wall) * 1000.0
+    # 控制循环进入到力矩发布完成
+    loop_to_publish_ms = ( publish_end_wall - now_wall) * 1000.0
+    # ROS发布函数调用耗时
+    publish_call_ms = ( publish_end_wall - publish_begin_wall) * 1000.0
+    # 构造时间诊断消息
+    timing_debug = Float64MultiArray()
+    timing_debug.data = [
+      float(state_code.get(self.state, -1)),
+      float(elapsed),
+      float(state_sample_seq),
+      # 仿真时间，单位s
+      state_stamp_ns * 1e-9,
+      state_receive_sim_ns * 1e-9,
+      control_sim_ns * 1e-9,
+      core_begin_sim_ns * 1e-9,
+      publish_sim_ns * 1e-9,
+      # 延迟及计算耗时，单位ms
+      float(state_age_core_ms),
+      float(state_age_publish_ms),
+      float(receive_to_core_ms),
+      float(core_time_ms),
+      float(
+        self.last_loop_gap_ms
+        if self.last_loop_gap_ms is not None
+        else float("nan")
+      ),
+      float(loop_to_publish_ms),
+      float(publish_call_ms),
+      float(result["qp_time_ms"]),
+      # 关节位置误差，3项
+      *(qd - q).tolist(),
+      # 关节速度误差，3项
+      *(dqd - dq).tolist(),
+      # 末端位置误差，2项
+      *(xd - x).tolist(),
+    ]
+    self.timing_debug_pub.publish(timing_debug)
+
     # 轨迹执行与终点保持期间发布反馈
     if self.state in ("EXECUTING", "FINISHING", "STOPPING"):
       self.publish_feedback(elapsed, qd, dqd, ddqd, q, dq)

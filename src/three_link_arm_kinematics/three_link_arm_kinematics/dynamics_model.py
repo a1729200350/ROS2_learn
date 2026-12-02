@@ -219,3 +219,34 @@ class DynamicsModel:
     G = self.calculate_gravity(q)
     tau = ( M @ q_ddot + V + G)
     return tau  
+  
+  # 批量逆动力学计算
+  def calculate_inverse_dynamics_batch(self, q, dq, ddq):
+    """批量计算关节参考轨迹的逆动力学力矩。"""
+    model = self
+    theta = np.cumsum(q, axis=1)
+    omega = np.cumsum(dq, axis=1)
+    alpha = np.cumsum(ddq, axis=1)
+    e = np.stack([np.cos(theta), np.sin(theta)], axis=-1)
+    n = np.stack([ -np.sin(theta), np.cos(theta)], axis=-1)
+    acc = ( alpha[..., None]*n - omega[..., None]**2*e)
+    weights = np.array([
+      [model.r1, 0, 0],
+      [model.L1, model.r2, 0],
+      [model.L1, model.L2, model.r3]
+    ])
+    masses = [model.m1, model.m2, model.m3]
+    inertia = [model.I1, model.I2, model.I3]
+    tau = np.zeros_like(q)
+    for i in range(3):
+      w = weights[i, :i+1]
+      a = np.einsum("k,nkd->nd", w, acc[:, :i+1])
+      F = masses[i]*( a + np.array([model.g, 0.0]))
+      moment = w*np.einsum( "nkd,nd->nk", n[:, :i+1], F)
+      tau[:, :i+1] += (
+        np.cumsum( moment[:, ::-1], axis=1)[:, ::-1]
+        + inertia[i]*alpha[:, i, None]
+      )
+    return tau
+  
+  

@@ -19,34 +19,11 @@ class StopTrajectorySearch:
     ddq = (dq0/T*(-6*s+6*s**2) + ddq0*(1-4*s+3*s**2))
     return q, dq, ddq
 
-  # 批量逆动力学计算
   def inverse_dynamics_batch(self, q, dq, ddq):
-    model = self.model
-    theta = np.cumsum(q, axis=1)
-    omega = np.cumsum(dq, axis=1)
-    alpha = np.cumsum(ddq, axis=1)
+    """复用动力学模型的批量逆动力学接口。"""
 
-    e = np.stack([np.cos(theta), np.sin(theta)], axis=-1)
-    n = np.stack([ -np.sin(theta), np.cos(theta)], axis=-1)
-    acc = ( alpha[..., None]*n - omega[..., None]**2*e)
-    weights = np.array([
-      [model.r1, 0, 0],
-      [model.L1, model.r2, 0],
-      [model.L1, model.L2, model.r3]
-    ])
-    masses = [model.m1, model.m2, model.m3]
-    inertia = [model.I1, model.I2, model.I3]
-    tau = np.zeros_like(q)
-    for i in range(3):
-      w = weights[i, :i+1]
-      a = np.einsum("k,nkd->nd", w, acc[:, :i+1])
-      F = masses[i]*( a + np.array([model.g, 0.0]))
-      moment = w*np.einsum( "nkd,nd->nk", n[:, :i+1], F)
-      tau[:, :i+1] += (
-        np.cumsum( moment[:, ::-1], axis=1)[:, ::-1]
-        + inertia[i]*alpha[:, i, None]
-      )
-    return tau
+    return self.model.calculate_inverse_dynamics_batch( q, dq, ddq)
+  
   # 解析最小奇异值，用于快速排除候选
   def min_sigma_batch(self, q):
     L1 = self.kin.L1
