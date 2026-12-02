@@ -60,9 +60,64 @@ class OSCControlCore:
     kin = self.controller.kinematics
     J = kin.jacobian(q)
     sigma_min = np.linalg.svd(J, compute_uv=False)[-1]
-    # 保留原有 OSC 安全检查
-    if sigma_min < self.MIN_TASK_SIGMA or np.max(np.abs(q)) > 3.14 or np.max(np.abs(dq)) > 10.0 or np.linalg.norm(q - qd) > 1.0:
-      raise ValueError(f"OSC 安全边界触发: sigma={sigma_min:.6f}")
+    
+    # 四项安全边界分别检查，保留原有阈值与 FAULT 保护路径
+    violations = []
+    # 1. 奇异值限制
+    if sigma_min < self.MIN_TASK_SIGMA:
+      violations.append(
+        f"[奇异值下限] sigma_min={sigma_min:.6f} "
+        f"< limit={self.MIN_TASK_SIGMA:.6f}"
+      )
+    # 2. 关节位置限制
+    position_limit = 3.14
+    position_bad = np.flatnonzero(np.abs(q) > position_limit)
+    if position_bad.size:
+      details = ", ".join(
+        f"joint{i + 1}: q={q[i]:.6f}, |q|={abs(q[i]):.6f}"
+        for i in position_bad
+      )
+      violations.append(
+        f"[关节位置绝对值] {details}; "
+        f"limit=±{position_limit:.6f} rad"
+      )
+    # 3. 关节速度限制
+    velocity_limit = 10.0
+    velocity_bad = np.flatnonzero(np.abs(dq) > velocity_limit)
+    if velocity_bad.size:
+      details = ", ".join(
+        f"joint{i + 1}: dq={dq[i]:.6f}, |dq|={abs(dq[i]):.6f}"
+        for i in velocity_bad
+      )
+      violations.append(
+        f"[关节速度绝对值] {details}; "
+        f"limit=±{velocity_limit:.6f} rad/s"
+      )
+    # 4. 关节位置跟踪误差限制
+    tracking_error = q - qd
+    tracking_error_norm = float(np.linalg.norm(tracking_error))
+    tracking_error_limit = 1.0
+    if tracking_error_norm > tracking_error_limit:
+      max_error_joint = int(np.argmax(np.abs(tracking_error)))
+      error_text = np.array2string(
+        tracking_error,
+        precision=6,
+        separator=", ",
+      )
+      violations.append(
+        f"[关节位置跟踪误差范数] "
+        f"||q-qd||_2={tracking_error_norm:.6f} "
+        f"> limit={tracking_error_limit:.6f} rad; "
+        f"error={error_text}; "
+        f"最大分量=joint{max_error_joint + 1} "
+        f"({tracking_error[max_error_joint]:.6f} rad)"
+      )
+    # 汇总所有触发项，仍通过原有异常路径进入 FAULT
+    if violations:
+      raise ValueError(
+        "OSC 安全边界触发: " + "；".join(violations)
+      )
+    
     # 关节空间参考转换为任务空间参考
     Jd = kin.jacobian(qd)
     xd = kin.forward_kinematics(qd)

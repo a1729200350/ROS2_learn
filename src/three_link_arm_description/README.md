@@ -13,8 +13,11 @@
 | [`three_link_arm_gazebo.launch.py`](launch/three_link_arm_gazebo.launch.py) | Gazebo 力矩控制实验 | Gazebo 状态、OSC 力矩、就绪检查、自动激活及独立状态监视 |
 | [`three_link_arm_jtc.launch.py`](launch/three_link_arm_jtc.launch.py) | Gazebo 位置轨迹实验 | 独立 position 型 JTC，加载后保持 `inactive`，不运行 OSC |
 | [`three_link_arm_moveit_osc.launch.py`](launch/three_link_arm_moveit_osc.launch.py) | 文件轨迹 OSC 实验 | MoveIt NPZ、effort 模型、就绪检查、自动激活与监视器 |
+| [`three_link_arm_moveit_osc_action.launch.py`](launch/three_link_arm_moveit_osc_action.launch.py) | 在线轨迹 OSC 实验 | `FollowJointTrajectory` 动作服务、力矩控制器与独立监视器 |
 
 JTC 启动文件已从原来的双层 `launch/launch/` 移到正常 `launch/` 目录，命令见下文。
+
+在线动作服务默认使用 `control_mode:=A_strict` 和固定 0.5 s 停止轨迹。可在该启动命令末尾加 `control_mode:=D_qp` 选择总力矩 QP，或加 `experimental_adaptive_stop:=true` 启用停止时长搜索和关节空间应急制动。见[动作服务说明](../three_link_arm_kinematics/README.md#自适应停止与应急状态)。
 
 ## 模型与配置对应关系
 

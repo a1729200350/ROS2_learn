@@ -15,6 +15,8 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from .osc_control_core import OSCControlCore
 from rclpy.duration import Duration
 from .stop_trajectory_sampler import StopTrajectorySampler
+from .stop_trajectory_search import StopTrajectorySearch
+from .joint_emergency_brake import JointEmergencyBrake
 
 #创建 Action Server 类
 class MoveItOSCActionServer(Node):
@@ -56,6 +58,10 @@ class MoveItOSCActionServer(Node):
     self.stop_start_time = None
     self.stop_outcome = None
     self.stop_peak_raw = np.zeros(3)
+    # STOPPING 切换力矩记录
+    self.stop_transition_pending = False
+    self.stop_transition_previous_torque = None
+    self.stop_transition_reason = None
     # Action Feedback 发布周期
     self.feedback_period = 0.1
     self.last_feedback_time = -float("inf")
@@ -67,6 +73,35 @@ class MoveItOSCActionServer(Node):
       torque_limit=(5.3, 5.3, 5.3),
       control_mode=control_mode,
     )
+    # 自适应制动实验开关，默认保留原控制流程
+    self.declare_parameter( "experimental_adaptive_stop", False)
+    self.experimental_adaptive_stop = (self.get_parameter( "experimental_adaptive_stop").value)
+    # 复用现有动力学及运动学模型
+    self.stop_search = StopTrajectorySearch(
+      model=self.core.osc.dynamics,
+      kin=self.core.controller.kinematics,
+      torque_limit=5.3
+    )
+    # 独立关节空间应急制动
+    self.emergency_brake = JointEmergencyBrake(
+      model=self.core.osc.dynamics,
+      torque_limit=5.3,
+      kv=10.0
+    )
+    # 搜索时间软预算
+    self.stop_search_budget_ms = 5.0
+    # 应急制动状态
+    self.emergency_states = (
+      "EMERGENCY_BRAKING",
+      "EMERGENCY_HOLD",
+      "EMERGENCY_FAILED",
+    )
+    self.emergency_start_time = None
+    self.emergency_low_speed_since = None
+    self.emergency_anchor = None
+    self.emergency_reason = None
+    self.emergency_timeout = 3.0
+    self.emergency_hold_duration = 2.0
     self.get_logger().info(f"当前 OSC 控制模式: {control_mode}")
 
     self.q = None
@@ -206,6 +241,8 @@ class MoveItOSCActionServer(Node):
   #验证与上下文管理函数
     # 检查新 Goal 的硬件与反馈条件，允许当前机械臂正在运动
   def check_goal_ready(self):
+    if self.state in self.emergency_states:
+      return "当前处于应急制动锁定状态"
     now = time.monotonic()
     if self.state == "FAULT":
       return "OSC 当前处于 FAULT"
@@ -284,6 +321,9 @@ class MoveItOSCActionServer(Node):
     self.stop_start_time = None
     self.stop_outcome = None
     self.stop_peak_raw = np.zeros(3)
+    self.stop_transition_pending = False
+    self.stop_transition_previous_torque = None
+    self.stop_transition_reason = None
     self.preempt_requested = False
     self.state = "PREPARING"
 
@@ -304,8 +344,13 @@ class MoveItOSCActionServer(Node):
     self.stop_start_time = None
     self.stop_outcome = None
     self.stop_peak_raw = np.zeros(3)
+    self.stop_transition_pending = False
+    self.stop_transition_previous_torque = None
+    self.stop_transition_reason = None
 
-    if self.state == "FAULT":
+    # 应急状态必须锁定
+    # 不自动进入IDLE或接管Pending
+    if (self.state == "FAULT" or self.state in self.emergency_states):
       return
 
     next_ctx = self.pending_context
@@ -338,7 +383,6 @@ class MoveItOSCActionServer(Node):
     self.activate_goal_context(next_ctx)
     self.get_logger().info("Pending -> Active，安全交接完成")
 
-  
   # 发布关节力矩
   def publish_torque(self, torque):
     msg = Float64MultiArray()
@@ -473,24 +517,243 @@ class MoveItOSCActionServer(Node):
         f"按当前趋势预计 {eta:.3f} s 到达奇异保护线"
       )
 
-  # 建立平滑停止轨迹
-  def begin_stop(self, now, qd, dqd, ddqd, canceled, reason ,error_code=None):
-    sampler = StopTrajectorySampler(qd, dqd, ddqd, duration=self.stop_duration)
-    sampler.validate_limits()
+  #新增应急制动入口
+    # 进入独立关节空间应急制动
+  def enter_emergency(self, now, reason):
+    self.state = "EMERGENCY_BRAKING"
+    self.emergency_start_time = now
+    self.emergency_low_speed_since = None
+    self.emergency_anchor = None
+    self.emergency_reason = reason
+    self.preempt_requested = False
+    # 保存切换前的力矩
+    self.stop_transition_previous_torque = (
+      None
+      if self.last_commanded_torque is None
+      else self.last_commanded_torque.copy()
+    )
+    self.stop_transition_pending = True
+    self.stop_transition_reason = reason
+    # 应急制动期间禁止Pending自动接管
+    if self.pending_context is not None:
+      pending = self.pending_context
+      self.pending_context = None
+      self.resolve_goal_context(pending, {
+        "success": False,
+        "error_code": -100,
+        "message": "进入应急制动，拒绝Pending Goal接管",
+      })
+    self.get_logger().warn( f"进入 EMERGENCY_BRAKING: {reason}")
 
+  # 独立关节空间应急控制周期
+  def emergency_control_step(self, now, q, dq):
+    # 保留硬件及反馈安全保护
+    if not self.effort_active:
+      self.fault("应急制动期间控制器未激活")
+      return
+    if (
+      self.last_joint_wall is None
+      or time.monotonic() - self.last_joint_wall > 0.2
+    ):
+      self.fault("应急制动期间关节反馈超时")
+      return
+    if (
+      not np.all(np.isfinite(q))
+      or not np.all(np.isfinite(dq))
+    ):
+      self.fault("应急制动反馈数据非法")
+      return
+    # 独立检查关节实际安全边界
+    if np.any(np.abs(q) > 3.14):
+      self.fault("应急制动关节位置超限")
+      return
+    # 应急模式采用URDF速度限制
+    if np.any(np.abs(dq) > 2.0):
+      self.fault("应急制动关节速度超限")
+      return
+    try:
+      result = self.emergency_brake.calculate(q, dq)
+      torque = result["torque"]
+      raw = result["raw"]
+      if (
+        not np.all(np.isfinite(raw))
+        or not np.all(np.isfinite(torque))
+        or np.any(np.abs(torque) > 5.3 + 1e-9)
+      ):
+        raise ValueError("应急制动力矩异常")
+    except (
+      ValueError,
+      RuntimeError,
+      np.linalg.LinAlgError,
+      FloatingPointError
+    ) as exc:
+      self.fault(str(exc))
+      return
+    # 记录应急切换首拍力矩阶跃
+    if self.stop_transition_pending:
+      previous = self.stop_transition_previous_torque
+      if previous is not None:
+        delta_tau = torque - previous
+        self.get_logger().info(
+          f"应急切换力矩阶跃: "
+          f"tau_before={previous.round(6)}, "
+          f"tau_after={torque.round(6)}, "
+          f"delta_tau={delta_tau.round(6)}, "
+          f"max_abs_delta="
+          f"{np.max(np.abs(delta_tau)):.6f} N·m"
+        )
+      self.stop_transition_pending = False
+      self.stop_transition_previous_torque = None
+      self.stop_transition_reason = None
+    # 发布独立应急力矩
+    self.publish_torque(torque)
+    self.last_raw_effort = raw.copy()
+    self.last_commanded_torque = torque.copy()
+    self.last_effort_wall = time.monotonic()
+    # 保留原来的力矩调试话题
+    torque_debug = Float64MultiArray()
+    torque_debug.data = np.concatenate(
+      [raw, torque]
+    ).tolist()
+    self.torque_debug_pub.publish(torque_debug)
+    # 已报告应急失败后保持锁定
+    # 继续限幅减速，不恢复OSC
+    if self.state == "EMERGENCY_FAILED":
+      return
+    # 判断是否满足低速及静态保持条件
+    velocity_ok = (
+      np.max(np.abs(dq))
+      <= self.stop_velocity_tolerance
+    )
+    hold_ok = result["hold_feasible"]
+    if velocity_ok and hold_ok:
+      if self.emergency_anchor is None:
+        self.emergency_anchor = q.copy()
+        self.emergency_low_speed_since = now
+      position_ok = (
+        np.max(np.abs(q - self.emergency_anchor))
+        <= self.stop_position_tolerance
+      )
+      if not position_ok:
+        self.emergency_anchor = None
+        self.emergency_low_speed_since = None
+    else:
+      self.emergency_anchor = None
+      self.emergency_low_speed_since = None
+    # 已经停止后，如果再次出现明显运动
+    # 不允许自动恢复正常控制
+    if self.state == "EMERGENCY_HOLD":
+      if self.emergency_anchor is None:
+        self.state = "EMERGENCY_FAILED"
+        self.get_logger().error(
+          "应急停止后无法持续保持"
+        )
+      return
+    # 持续满足停止条件
+    if self.emergency_low_speed_since is not None:
+      hold_elapsed = (now - self.emergency_low_speed_since)
+      if hold_elapsed >= self.emergency_hold_duration:
+        self.state = "EMERGENCY_HOLD"
+        self.get_logger().info(
+          f"应急制动完成: "
+          f"q={q.round(6)}, "
+          f"dq={dq.round(6)}, "
+          f"gravity_margin="
+          f"{result['gravity_margin'].round(6)}"
+        )
+        if (
+          self.execution_future is not None
+          and not self.execution_future.done()
+        ):
+          self.execution_future.set_result({
+            "success": False,
+            "error_code": -100,
+            "message": "正常制动不可用，已完成应急减速",
+          })
+        return
+    # 未能在规定时间内停稳
+    if now - self.emergency_start_time >= self.emergency_timeout:
+      self.state = "EMERGENCY_FAILED"
+      self.get_logger().error(
+        f"应急制动未能按时停稳: "
+        f"dq={dq.round(6)}, "
+        f"gravity_margin="
+        f"{result['gravity_margin'].round(6)}"
+      )
+      if (
+        self.execution_future is not None
+        and not self.execution_future.done()
+      ):
+        self.execution_future.set_result({
+          "success": False,
+          "error_code": -100,
+          "message": "应急制动未能按时停稳",
+        })
+
+  # 建立平滑停止轨迹，并返回 STOPPING 当拍参考状态
+  def begin_stop(self, now, qd, dqd, ddqd,canceled, reason, error_code=None):
+    if self.experimental_adaptive_stop:
+      # 使用实测状态作为停止轨迹初始状态
+      # 初始加速度采用此前实验的B方案
+      q0 = self.q.copy()
+      dq0 = self.dq.copy()
+      ddq0 = np.zeros(3)
+      result = self.stop_search.search( q0, dq0, ddq0, budget_ms=self.stop_search_budget_ms)
+      status = result["status"]
+      self.get_logger().info(
+        f"自适应停止搜索: "
+        f"status={status}, "
+        f"search_ms={result['search_ms']:.3f}"
+      )
+      if status == "FEASIBLE":
+        sampler = result["sampler"]
+        self.get_logger().info(
+          f"选中停止时间: "
+          f"T={sampler.duration:.3f}s, "
+          f"min_sigma={result['min_sigma']:.6f}, "
+          f"peak_tau={result['peak_tau'].round(6)}"
+        )
+      else:
+        # 无可行候选或搜索超时
+        # 不直接触发普通FAULT
+        self.enter_emergency( now, f"{reason}; {status}; " f"{result.get('reason', '')}")
+        return q0, dq0, ddq0
+    else:
+      # 保留原固定时间停止方式
+      sampler = StopTrajectorySampler( qd, dqd, ddqd, duration=self.stop_duration)
+      sampler.validate_limits()
     self.stop_sampler = sampler
     self.stop_start_time = now
     self.stop_peak_raw = np.zeros(3)
     if error_code is None:
-      error_code = FollowJointTrajectory.Result.SUCCESSFUL if canceled else FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
-    self.stop_outcome = {
-      "success": False,
-      "canceled": canceled,
-      "error_code": error_code,
-      "message": reason,
+      error_code = (
+        FollowJointTrajectory.Result.SUCCESSFUL
+        if canceled
+        else FollowJointTrajectory.Result.PATH_TOLERANCE_VIOLATED
+      )
+    self.stop_outcome = {"success": False, "canceled": canceled,"error_code": error_code, "message": reason,
     }
+    # 保存上一控制周期已经发布的最终力矩
+    self.stop_transition_previous_torque = (
+      None
+      if self.last_commanded_torque is None
+      else self.last_commanded_torque.copy()
+    )
+    self.stop_transition_reason = reason
+    self.stop_transition_pending = True
     self.state = "STOPPING"
-    self.get_logger().info(f"进入 STOPPING: {reason}, q_stop={sampler.q_stop.round(6)}")
+    # 关键：立即取得停止轨迹第0秒参考
+    q_stop_ref, dq_stop_ref, ddq_stop_ref = (
+      self.stop_sampler.sample(0.0)
+    )
+    self.get_logger().info(
+      f"进入 STOPPING: {reason}, "
+      f"q_stop={sampler.q_stop.round(6)}, "
+      f"首拍参考 q={q_stop_ref.round(6)}, "
+      f"dq={dq_stop_ref.round(6)}, "
+      f"ddq={ddq_stop_ref.round(6)}"
+    )
+    return q_stop_ref, dq_stop_ref, ddq_stop_ref
 
   #编写 Goal 接收回调
   def goal_callback(self, goal_request):
@@ -533,11 +796,11 @@ class MoveItOSCActionServer(Node):
       "future": Future(executor=self.executor),
     }
     self.goal_contexts[id(goal_handle)] = ctx
-    if self.state == "FAULT":
+    if (self.state == "FAULT" or self.state in self.emergency_states):
       self.resolve_goal_context(ctx, {
         "success": False,
         "error_code": -100,
-        "message": "OSC 已进入 FAULT",
+        "message": f"当前控制状态禁止接管: {self.state}",
       })
     elif self.active_context is None:
       self.activate_goal_context(ctx)
@@ -681,6 +944,10 @@ class MoveItOSCActionServer(Node):
       return
     self.last_sim = now
     q, dq = self.q.copy(), self.dq.copy()
+    # 应急模式独立计算，不进入OSC
+    if self.state in self.emergency_states:
+      self.emergency_control_step(now, q, dq)
+      return
     # 首次建立保持姿态
     if self.hold_q is None:
       if np.max(np.abs(dq)) > 0.1:
@@ -736,23 +1003,60 @@ class MoveItOSCActionServer(Node):
         if self.start_time is None:
           self.start_time = now
           self.last_feedback_time = -float("inf")
-        self.begin_stop(now, qd, dqd, ddqd, True, "用户取消轨迹")
+        qd, dqd, ddqd = self.begin_stop(now, qd, dqd, ddqd,True, "用户取消轨迹")
       # 新 Goal 到达，要求 Active 安全停止
       elif self.preempt_requested and self.pending_context is not None and self.state in ("EXECUTING", "FINISHING"):
         self.preempt_requested = False
-        self.begin_stop(now, qd, dqd, ddqd, False, "被新 Goal 抢占", error_code=-100)
+        qd, dqd, ddqd = self.begin_stop(now, qd, dqd, ddqd, False, "被新 Goal 抢占",error_code=-100)
       # 路径容差超限
       elif self.state == "EXECUTING" and elapsed < self.active_sampler.duration:
         path_failure = self.check_path_tolerance(qd, dqd, q, dq)
         if path_failure is not None:
-          self.begin_stop(now, qd, dqd, ddqd, False, path_failure)
+          qd, dqd, ddqd = self.begin_stop(now, qd, dqd, ddqd,False, path_failure)
       # 调用 OSC 控制算法
+      # begin_stop()可能在本拍切换至应急制动
+      if self.state in self.emergency_states:
+        self.emergency_control_step(now, q, dq)
+        return
       # 调用 OSC 控制算法并统计耗时
       core_start = time.perf_counter()
       result = self.core.calculate(q, dq, qd, dqd, ddqd)
       core_time_ms = (time.perf_counter() - core_start) * 1000.0
       torque = result["torque"]
+      if self.stop_transition_pending:
+        if self.stop_transition_previous_torque is None:
+          self.get_logger().warning(
+            f"STOPPING 切换力矩阶跃无法计算: "
+            f"reason={self.stop_transition_reason}, "
+            "切换前尚无已发布力矩"
+          )
+        else:
+          tau_before = self.stop_transition_previous_torque
+          delta_tau = torque - tau_before
+          self.get_logger().info(
+            f"STOPPING 切换力矩阶跃: "
+            f"reason={self.stop_transition_reason}, "
+            f"tau_before={tau_before.round(6)}, "
+            f"tau_after={torque.round(6)}, "
+            f"delta_tau={delta_tau.round(6)}, "
+            f"max_abs_delta="
+            f"{np.max(np.abs(delta_tau)):.6f} N·m, "
+            f"l2_delta="
+            f"{np.linalg.norm(delta_tau):.6f} N·m"
+          )
+        self.stop_transition_pending = False
+        self.stop_transition_previous_torque = None
+        self.stop_transition_reason = None
+
     except (ValueError,RuntimeError, np.linalg.LinAlgError, FloatingPointError) as exc:
+      if self.stop_transition_pending:
+        self.get_logger().error(
+          f"STOPPING 切换当拍力矩计算失败，无法计算 Δτ: "
+          f"reason={self.stop_transition_reason}, error={exc}"
+        )
+        self.stop_transition_pending = False
+        self.stop_transition_previous_torque = None
+        self.stop_transition_reason = None
       self.fault(str(exc))
       return
     # 发布力矩

@@ -7,12 +7,17 @@ from launch.substitutions import LaunchConfiguration
 from launch.event_handlers import OnProcessExit
 from launch.actions import ( IncludeLaunchDescription, RegisterEventHandler, )
 from launch.launch_description_sources import (PythonLaunchDescriptionSource,)
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.actions import Node
 control_mode_arg = DeclareLaunchArgument(
     "control_mode",
     default_value="A_strict",
     description="OSC control mode: A_strict or D_qp",
   )
+adaptive_stop_arg = DeclareLaunchArgument(
+  "experimental_adaptive_stop",
+  default_value="false"
+)
 def generate_launch_description():
   description_share = get_package_share_directory( "three_link_arm_description")
   gazebo_share = get_package_share_directory("ros_gz_sim")
@@ -86,8 +91,12 @@ def generate_launch_description():
     parameters=[{
       "use_sim_time": True,
       "control_mode": LaunchConfiguration("control_mode"),
+      "experimental_adaptive_stop": ParameterValue(
+        LaunchConfiguration("experimental_adaptive_stop"),value_type=bool
+      ),
     }],
     remappings=[("/joint_effort_command", "/effort_controller/commands")],
+    
   )
   
   auto_activator_node = Node(
@@ -121,4 +130,5 @@ def generate_launch_description():
     RegisterEventHandler(OnProcessExit(target_action=effort_spawner,on_exit=lambda event, context: ([osc_node,auto_activator_node] if event.returncode == 0 else []),)),
     spawn_robot,
     control_mode_arg,
+    adaptive_stop_arg,
   ])

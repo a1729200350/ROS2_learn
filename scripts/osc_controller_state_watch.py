@@ -2,10 +2,12 @@ import rclpy
 import subprocess
 import threading
 import time
+import math
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from controller_manager_msgs.msg import ControllerManagerActivity
+
 class ControllerStateWatch(Node):
   def __init__(self):
     super().__init__("osc_controller_state_watch")
@@ -18,7 +20,7 @@ class ControllerStateWatch(Node):
     self.tracking_timeout = 0.5
     self.startup_grace = 2.0
     # 订阅 OSC 输出
-    self.create_subscription(Float64MultiArray,"/osc_tracking",self.tracking_callback, 10,)
+    self.create_subscription(Float64MultiArray,"/osc_torque_debug",self.tracking_callback, 10,)
     # 每 50ms 检查一次
     self.create_timer( 0.05,self.check_tracking_timeout,)
     qos = QoSProfile(
@@ -102,7 +104,13 @@ class ControllerStateWatch(Node):
       self.get_logger().error(f"Gazebo 暂停操作异常: {exc}")
 
   def tracking_callback(self, msg):
-    """记录最近收到 OSC 跟踪消息的时间。"""
+    """记录最近收到有效力矩调试消息的时间。"""
+    # 前3项为原始力矩，后3项为最终输出力矩
+    if len(msg.data) != 6:
+      return
+    # 非有限数据不能作为有效控制输出
+    if not all(math.isfinite(v) for v in msg.data):
+      return
     self.last_tracking_time = time.monotonic()
 
   def trigger_fault(self, reason):

@@ -8,16 +8,18 @@ MoveIt 轨迹采集、转换、插值及文件轨迹 OSC 的录包分析位于�
 
 ## 控制器与 OSC 输出监视
 
-[`osc_controller_state_watch.py`](osc_controller_state_watch.py) 由原 OSC 的 `three_link_arm_gazebo.launch.py` 或文件驱动的 `three_link_arm_moveit_osc.launch.py` 自动启动，不必另开一份；独立 JTC launch 不启动它。它不是纯日志查看器：触发故障后会主动请求暂停仿真。
+原 OSC、MoveIt 文件轨迹 OSC 和在线动作服务的 Gazebo 入口都会启动[独立监视器](osc_controller_state_watch.py)。监视器观察 `effort_controller` 的状态以及 `/osc_torque_debug` 的消息到达时间，触发故障后主动请求暂停仿真。
 
 | 监视条件 | 当前行为 |
 | --- | --- |
 | 尚未观察到 `effort_controller` 为 `active` | 等待，不按未激活判故障 |
 | 曾经激活，后来状态变为非 `active` 或控制器缺失 | 锁定故障 |
-| 已激活，但从未收到 `/osc_tracking` | 激活超过 `2 s` 后锁定故障 |
-| 已激活且收到过 `/osc_tracking` | 最近消息距今超过 `0.5 s` 时锁定故障 |
+| 已激活，但始终未收到有效的 `/osc_torque_debug` | 自观察到激活起超过 2 s 后锁定故障 |
+| 已激活且曾收到有效的 `/osc_torque_debug` | 距最近有效消息超过 0.5 s 时锁定故障 |
 
-控制器状态来自 `/controller_manager/activity`（`ControllerManagerActivity`），采用可靠、瞬态本地、深度为 1 的 QoS；跟踪消息使用 `Float64MultiArray`。每 `0.05 s` 检查一次，消息年龄由单调墙钟计算。脚本只记录跟踪消息的到达时间，不检查其数值是否正确或是否饱和。
+控制器状态来自 `/controller_manager/activity`（`ControllerManagerActivity`），采用可靠、瞬态本地、深度为 1 的 QoS。力矩消息类型为 `Float64MultiArray`，须恰好含六个有限数值，前三项为原始力矩，后三项为最终输出。长度有误或含 NaN、无穷大的消息会被忽略。监视器每 0.05 s 用单调时钟检查是否超时。
+
+在线动作服务在正常控制和关节空间应急制动期间均发布这六项数据。`three_link_arm_gazebo.launch.py` 和 `three_link_arm_moveit_osc.launch.py` 启动的控制节点目前都没有发布 `/osc_torque_debug`。单独运行这两个入口中的任一个，即使 `/osc_tracking` 正常，监视器在激活超过 2 s 后仍会请求暂停仿真。
 
 故障只触发一次，后台线程先请求 `/world/empty/control` 的 `pause: true`，成功后读取 `/world/empty/stats` 确认 `paused: true`。“接受暂停请求”与“确认已暂停”是不同日志；失败或超时会报告错误。脚本不发布零力矩、不自动重启控制器，也不自动恢复世界。
 
