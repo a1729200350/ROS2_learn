@@ -1,6 +1,6 @@
 # ROS2_learn
 
-一个面向 ROS 2 入门与机械臂运动学实验的学习工作空间，包含双 `turtlesim`、三连杆机械臂 URDF/RViz、约束逆运动学、动力学、操作空间控制与离线仿真，以及 ros2_control、Gazebo 和 MoveIt 配置。当前同时保留 OSC 力矩控制与独立的位置轨迹控制实验入口。
+一个面向 ROS 2 入门与机械臂运动学实验的学习工作空间，包含双 `turtlesim`、三连杆机械臂 URDF/RViz、约束逆运动学、动力学、操作空间控制与离线仿真，以及 ros2_control、Gazebo 和 MoveIt 配置。三连杆提供 JTC 位置轨迹控制和 OSC 力矩控制两条执行路线。OSC 既可在 Python 节点中运行，也可作为 C++ 插件在 ros2_control 的更新周期内直接写入关节力矩。
 
 ## 功能包
 
@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | `my_turtle_launch` | `ament_python` | 同时启动两个带命名空间的 `turtlesim` 节点，分别使用红色和蓝色背景 |
 | `three_link_arm_description` | `ament_cmake` | 三连杆 URDF、RViz、ros2_control 模拟硬件与位置轨迹控制配置，以及 Gazebo 专用 URDF、启动文件和力矩控制器配置 |
+| [`three_link_arm_controller`](src/three_link_arm_controller/) | `ament_cmake`（C++17） | 原生 OSC 控制器插件、共用数学库及与 Python 基线对照的数值测试 |
 | `three_link_arm_kinematics` | `ament_python` | 运动学、动力学、关节空间控制、轨迹生成与监控，以及操作空间控制 ROS 2 节点、计算模块与离线实验 |
 | `three_link_arm_moveit_config` | `ament_cmake` | MoveIt 配置、JTC 规划组件，以及轨迹采集、OSC 转换/插值、离线验证与录包分析工具 |
 
@@ -53,6 +54,7 @@
 - Python 3、NumPy、SciPy、OSQP；离线分析 CSV 与绘图还需要 pandas、Matplotlib
 - RViz2、`joint_state_publisher_gui`、`robot_state_publisher` 和 `turtlesim`
 - ros2_control、ros2_controllers、`controller_manager`、`controller_manager_msgs`、`trajectory_msgs`、`std_msgs`、`std_srvs`
+- C++ OSC 插件使用 Eigen3、`osqp_vendor` 提供的 OSQP，以及 ros2_control 的 `controller_interface` 和 `pluginlib`。依赖由[控制器包清单](src/three_link_arm_controller/package.xml)声明。
 - Gazebo 示例额外需要 `ros_gz_sim`、`ros_gz_bridge`、`gz_ros2_control`；查看 MCAP 实验录包需要对应的 rosbag2 存储插件
 - MoveIt 配置包另声明了 `moveit_configs_utils`、规划/可视化组件、Setup Assistant 和 `xacro` 等依赖，见该包的 `package.xml`
 - JTC 离线分析额外读取 `control_msgs/msg/JointTrajectoryControllerState`，需要 `control_msgs`、`rosbag2_py`、MCAP 插件、NumPy 和 Matplotlib
@@ -390,7 +392,7 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 此启动文件已包含 OSC 节点及控制器启动流程，不需要再单独启动第 9 节的独立动力学仿真器或第二个 OSC 节点。源码中的启动顺序和就绪门槛不等于运行结果，是否成功激活仍需以本次日志和控制器状态为准。
 
-三个 Gazebo OSC 入口共用启动流程，并从 `three_link_arm_kinematics` 启动 `osc_controller_state_watch`。经典 OSC、NPZ 回放和在线动作服务都发布 `/osc_torque_debug`，前三项是原始力矩，后三项是最终指令。控制器激活后一直收不到有效消息超过 2 s，或已收到的有效消息中断超过 0.5 s，监视器会请求暂停 `empty` 世界。见[监视节点说明](scripts/README.md#控制器与-osc-输出监视)。
+三个 Python Gazebo OSC 入口共用启动流程，并从 `three_link_arm_kinematics` 启动 `osc_controller_state_watch`，默认监视 `effort_controller`。经典 OSC、NPZ 回放和在线动作服务都发布 `/osc_torque_debug`，前三项是原始力矩，后三项是最终指令。控制器激活后一直收不到有效消息超过 2 s，或已收到的有效消息中断超过 0.5 s，监视器会请求暂停 `empty` 世界。见[监视节点说明](scripts/README.md#控制器与-osc-输出监视)。
 
 ### 11. 独立 Gazebo JTC 与 MoveIt 配置
 
@@ -443,7 +445,7 @@ ros2 service call /osc_start std_srvs/srv/Trigger "{}"
 
 离线闭环支持 `A_strict`、`B_all_damped`、`C_split` 和 `D_qp` 四种模式。`D_qp` 在每个控制周期检查总力矩是否满足任务加速度和关节力矩上限，并可在轨迹末段平滑调整零空间姿态目标。控制周期为 `10 ms`，积分步长为 `1 ms`。运行示例和两组力矩上限的实测结果见[离线闭环工具说明](src/three_link_arm_moveit_config/tools/README.md#离线闭环与命令延迟)。
 
-本次检查通过 Python 语法、XML 解析、两个 Xacro 入口展开、三个轨迹分析入口及两个 QP 实验；总力矩实验还检查了非零速度下的零空间姿态项、主任务等式与力矩约束。现有样例的 A/B/C 三方案在 `0/20 ms` 延迟下共六组内存闭环均完成，检查了有限数值、力矩限制和延迟队列对应关系；没有生成或上传新的实验数据。这些离线方案尚未接入在线控制节点，本次没有进行 ROS/Gazebo 运行或硬件验证。
+此前的离线检查覆盖 Python 语法、XML 解析、两个 Xacro 入口展开、三个轨迹分析入口及两个 QP 实验。总力矩实验检查了非零速度下的零空间姿态项、主任务等式与力矩约束。现有样例的 A/B/C 三方案在 `0/20 ms` 延迟下共完成六组内存闭环，检查了有限数值、力矩限制和延迟队列对应关系。第 14、15 节的在线控制入口支持其中的 `A_strict` 和 `D_qp` 模式。
 
 ### 14. 通过 ROS 2 Action 在线执行 OSC 轨迹
 
@@ -467,12 +469,45 @@ ros2 control list_controllers
 
 在 Gazebo 中使用 MoveIt 规划并交给 OSC 执行时，启动上述动作服务，再分别启动 `move_group_osc.launch.py` 和使用仿真时间的 RViz。轨迹工具支持预览已有 ZIP，或通过 `--joint-goal Q1 Q2 Q3` 请求规划并验证三个关节的目标角度。加 `--send` 才会发送执行请求。见 [MoveIt 启动说明](src/three_link_arm_moveit_config/README.md#通过-osc-执行-moveit-规划)和[轨迹工具说明](src/three_link_arm_moveit_config/tools/README.md#按关节目标规划)。
 
+### 15. Gazebo 中的 C++ 原生 OSC 控制器
+
+`three_link_arm_controller/OSCController` 在 ros2_control 的 `update()` 中直接读取三个关节的 `position`、`velocity` 状态接口并写入 `effort` 接口。控制器管理器配置为 200 Hz，每关节力矩限值为 ±5.3 N·m。[控制器配置](src/three_link_arm_description/config/three_link_arm_controllers.yaml)中的 `osc_controller.ros__parameters.control_mode` 默认为 `A_strict`，也支持 `D_qp`。
+
+在已构建并加载工作空间的终端中，以下命令启动原生控制器实验环境。
+
+```bash
+ros2 launch three_link_arm_description three_link_arm_cpp_osc.launch.py
+```
+
+启动文件先生成 Gazebo 模型并启动 `joint_state_broadcaster`，再以 `inactive` 状态加载 `osc_controller`。在第二个已加载环境的终端，确认它处于 `inactive` 后再激活，并检查 Action 接口。
+
+```bash
+ros2 control list_controllers
+ros2 control set_controller_state osc_controller active
+ros2 control list_controllers
+ros2 action info /osc_controller/follow_joint_trajectory
+```
+
+激活要求各关节距初始姿态 `[0.5, -0.8, 1.2]` 的偏差均不超过 0.05 rad，速度绝对值均不超过 0.02 rad/s，且静态保持有正力矩余量。成功后先保持实测姿态，再通过 `/osc_controller/follow_joint_trajectory` 接收轨迹。第 14 节的 MoveIt 配置指向 Python 服务 `/osc_goal_probe/follow_joint_trajectory`。
+
+原生控制器发布 `/osc_native_debug` 和 `/osc_torque_debug`。该启动文件将监视节点的 `controller_name` 设为 `osc_controller`，便于检查插件的激活状态和力矩输出。
+
 ## 测试
 
 ```bash
 colcon test --event-handlers console_direct+
 colcon test-result --verbose
 ```
+
+C++ 控制核心另有手动数值回归。按上文默认方式构建并加载环境后，可在工作空间根目录用以下命令复核控制输出。
+
+```bash
+python3 src/three_link_arm_controller/test/test_osc_core_regression.py \
+  install/three_link_arm_controller/lib/three_link_arm_controller/osc_core_probe \
+  src/three_link_arm_moveit_config/manual_tests/osc_core_regression.json
+```
+
+测试使用 Python 控制核心生成的 10 组固定样本，核对两种模式的控制策略、原始与输出力矩、任务空间位置、最小奇异值和奇异保护。全部通过时输出 `10 / 10 records PASS`。
 
 ## 目录结构
 
@@ -509,6 +544,7 @@ ros2_ws/
 │   └── finite_difference_velocity_reference.py
 └── src/
     ├── my_turtle_launch/
+    ├── three_link_arm_controller/    # C++ OSC 插件、数学库及数值回归
     ├── three_link_arm_description/   # README、launch、config、urdf
     ├── three_link_arm_kinematics/    # README、节点、计算模块与实验
     └── three_link_arm_moveit_config/ # README、配置、launch、tools 与 manual_tests

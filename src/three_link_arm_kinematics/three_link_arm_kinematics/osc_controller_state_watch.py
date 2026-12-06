@@ -11,6 +11,11 @@ from controller_manager_msgs.msg import ControllerManagerActivity
 class ControllerStateWatch(Node):
   def __init__(self):
     super().__init__("osc_controller_state_watch")
+    # 兼容Python和C++两种控制架构
+    self.controller_name = self.declare_parameter(
+      "controller_name",
+      "effort_controller"
+    ).value
     self.seen_active = False
     self.fault = False
     self.last_state = None
@@ -39,7 +44,7 @@ class ControllerStateWatch(Node):
   def activity_callback(self, msg):
     controller = next(
       (c for c in msg.controllers
-        if c.name == "effort_controller"),
+        if c.name == self.controller_name),
       None,
     )
     state = (controller.state.label if controller is not None else "missing")
@@ -52,7 +57,7 @@ class ControllerStateWatch(Node):
       if state == "active":
         self.seen_active = True
         self.active_since = time.monotonic()
-        self.get_logger().info("ACTIVE: effort_controller 已成功接管")
+        self.get_logger().info(f"ACTIVE: {self.controller_name} 已成功接管")
       else:
         self.get_logger().info(f"WAITING: 当前状态={state}")
       return

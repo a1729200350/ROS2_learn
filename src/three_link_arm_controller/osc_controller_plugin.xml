@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<library path="three_link_arm_osc_controller">
+  <class
+    name="three_link_arm_controller/OSCController"
+    type="three_link_arm_controller::OSCController"
+    base_class_type="controller_interface::ControllerInterface">
+
+    <description>
+      Native operational space controller for
+      the three-link robot arm.
+    </description>
+
+  </class>
+
+</library>
