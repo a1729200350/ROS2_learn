@@ -33,6 +33,15 @@
 
 `home` 是可选择的命名姿态，不表示机器人会自动移动到该位置。SRDF 中的碰撞排除表也不能替代对具体规划场景的验证。
 
+## KDL 位置逆解的日志级别
+
+可选的 [KDL 日志补丁](../../patches/moveit2-kdl-position-only-log.patch) 将位置逆解提示 `Using position only ik` 的日志级别从 `INFO` 调整为 `DEBUG`。补丁基于 MoveIt 2 提交 `1ade0e9dcf50dbbbc3a984b995c786cf12736235`。在工作空间根目录运行以下命令，可对该版本的干净 `src/moveit2` 检出先检查、再应用补丁。
+
+```bash
+git -C src/moveit2 apply --check ../../patches/moveit2-kdl-position-only-log.patch
+git -C src/moveit2 apply ../../patches/moveit2-kdl-position-only-log.patch
+```
+
 ## 已有启动入口
 
 生成的组件入口使用 `moveit_configs_utils`；新增 Gazebo 入口则显式创建 `move_group` 节点。这些入口按用途选择，不是需要无条件一起运行的进程：

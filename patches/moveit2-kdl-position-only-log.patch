@@ -1,0 +1,13 @@
+diff --git a/moveit_kinematics/kdl_kinematics_plugin/src/kdl_kinematics_plugin.cpp b/moveit_kinematics/kdl_kinematics_plugin/src/kdl_kinematics_plugin.cpp
+index 5df94a98732f8dae5934c197317d196350156e48..6e75610fa0e910252557510dc588d403b9641007 100644
+--- a/moveit_kinematics/kdl_kinematics_plugin/src/kdl_kinematics_plugin.cpp
++++ b/moveit_kinematics/kdl_kinematics_plugin/src/kdl_kinematics_plugin.cpp
+@@ -343,7 +343,7 @@ bool KDLKinematicsPlugin::searchPositionIK(const geometry_msgs::msg::Pose& ik_po
+ 
+   auto orientation_vs_position_weight = params_.position_only_ik ? 0.0 : params_.orientation_vs_position;
+   if (orientation_vs_position_weight == 0.0)
+-    RCLCPP_INFO(getLogger(), "Using position only ik");
++    RCLCPP_DEBUG(getLogger(), "Using position only ik");
+ 
+   Eigen::Matrix<double, 6, 1> cartesian_weights;
+   cartesian_weights.topRows<3>().setConstant(1.0);
