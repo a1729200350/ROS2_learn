@@ -37,6 +37,18 @@ python3 src/three_link_arm_moveit_config/tools/send_moveit_osc_goal.py --joint-g
 
 最终验证按 1 ms 间隔及全部原始路点检查关节限位、奇异值和模型力矩，再按 50 ms 间隔及全部路点调用 `/check_state_validity` 检查碰撞。命令默认打印策略、时长、峰值力矩及验证结果。需要执行时在末尾加 `--send`。ZIP 文件和 `--joint-goal` 每次任选一种输入。
 
+## 原生控制器客户端
+
+以下命令从工作空间根目录运行。先激活原生 `osc_controller` 并启动对应的 [MoveIt 规划入口](../README.md#原生-c-osc-的规划与执行)。
+
+```bash
+python3 src/three_link_arm_moveit_config/tools/send_moveit_cpp_osc_goal.py --joint-goal 0.5 -0.8 1.2
+```
+
+`--joint-goal` 的三个值依次为三个关节的目标角度（rad）。默认只规划和验证，加 `--send` 才执行。`--smooth` 在采用中间路点的路径上尝试平滑速度，`--optimize-time` 同时启用平滑，并在平滑成功时尝试优化分段时长。该原生客户端的 ZIP 模式仅供读取。
+
+要在终端确认 RViz 规划的轨迹，先运行 `python3 src/three_link_arm_moveit_config/tools/send_rviz_cpp_osc_goal.py`，再在 RViz 点击 **Plan**。脚本最多等待 120 s，验证后输入 `y`，它会复查实测起点并发送轨迹。使用 RViz 的 **Execute** 按钮时改用 `rviz_osc_executor.py`。可添加 `MarkerArray` 显示并选择 `/osc_trajectory_markers`，对照原始规划、最终参考和实际路径。
+
 ## 采集新规划
 
 在 ROS 2 环境中具备 `rclpy`、`moveit_msgs` 和 NumPy 后，从工作空间根目录启动：

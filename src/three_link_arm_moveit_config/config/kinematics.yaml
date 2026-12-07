@@ -1,1 +1,9 @@
-{}
+arm:
+  # KDL数值逆运动学求解器
+  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
+  # 冗余关节搜索分辨率
+  kinematics_solver_search_resolution: 0.005
+  # 单次求解超时时间（秒）
+  kinematics_solver_timeout: 0.05
+  # 仅求解末端位置，不限制末端朝向
+  position_only_ik: true

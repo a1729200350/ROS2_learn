@@ -1,0 +1,13 @@
+# C++原生OSC控制器映射
+moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
+moveit_simple_controller_manager:
+  controller_names:
+    - osc_controller
+  osc_controller:
+    type: FollowJointTrajectory
+    joints:
+      - joint1
+      - joint2
+      - joint3
+    action_ns: follow_joint_trajectory
+    default: true

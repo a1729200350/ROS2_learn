@@ -31,4 +31,4 @@ joint_trajectory_controller:
 # C++原生OSC控制器参数
 osc_controller:
   ros__parameters:
-    control_mode: A_strict
+    control_mode: D_qp

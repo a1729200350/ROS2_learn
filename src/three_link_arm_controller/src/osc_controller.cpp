@@ -73,7 +73,9 @@ void OSCController::init_action()
         -> rclcpp_action::GoalResponse
       {
         const auto epoch = action_epoch_.load();
-        if (epoch % 2 == 0) {
+        if (
+          epoch % 2 == 0 || protection_state_.load() != ProtectionState::Normal
+        ) {
           return rclcpp_action::GoalResponse::REJECT;
         }
 
@@ -113,7 +115,9 @@ void OSCController::init_action()
             throw std::invalid_argument( "Final posture cannot be held");
           }
           // 验证期间控制器不能改变激活批次
-          if (action_epoch_.load() != epoch) {
+          if (
+            action_epoch_.load() != epoch ||
+            protection_state_.load() != ProtectionState::Normal) {
             throw std::runtime_error( "Controller activation changed");
           }
 
@@ -259,7 +263,9 @@ void OSCController::dispatch_waiting_goal()
 
   // 防止停用控制器后接管旧任务
   if (
-    action_epoch_.load() != waiting_epoch_ || waiting_epoch_ % 2 == 0
+    action_epoch_.load() != waiting_epoch_ ||
+    waiting_epoch_ % 2 == 0 ||
+    protection_state_.load() != ProtectionState::Normal
   ) {
     discard_waiting_goal( "Controller activation changed");
     action_phase_.store(ActionPhase::Idle);
@@ -297,7 +303,8 @@ void OSCController::disable_action( ActionPhase terminal)
     phase == ActionPhase::Settling||
     phase == ActionPhase::CancelRequested ||
     phase == ActionPhase::PreemptRequested ||
-    phase == ActionPhase::Stopping 
+    phase == ActionPhase::Stopping ||
+    phase == ActionPhase::Emergency
 
   ) {
     if (action_phase_.compare_exchange_strong( phase, terminal))
@@ -310,6 +317,13 @@ void OSCController::disable_action( ActionPhase terminal)
 // 仅在非实时诊断线程中调用
 void OSCController::publish_action_status( const NativeDiagnosticSample * sample)
 {
+
+  // 进入独立保护状态后禁止等待任务接管
+  if (
+    protection_state_.load() != ProtectionState::Normal && waiting_handle_
+  ) {
+    discard_waiting_goal( "Controller protection locked");
+  }
 
   // 独立处理等待任务的取消
   if (
@@ -405,7 +419,10 @@ void OSCController::publish_action_status( const NativeDiagnosticSample * sample
     phase != ActionPhase::Fault &&
     phase != ActionPhase::Canceled &&
     phase != ActionPhase::StopFailed &&
-    phase != ActionPhase::Preempted
+    phase != ActionPhase::Preempted &&
+    phase != ActionPhase::SingularityStop &&
+    phase != ActionPhase::EmergencyStopped &&
+    phase != ActionPhase::EmergencyFailed
   ) {
     return;
   }
@@ -426,12 +443,12 @@ void OSCController::publish_action_status( const NativeDiagnosticSample * sample
       break;
     case ActionPhase::PathViolation:
       result->error_code = Action::Result::PATH_TOLERANCE_VIOLATED;
-      result->error_string = "Path tolerance violated";
+      result->error_string = "Path tolerance violated, controlled stop completed";
       goal_handle_->abort(result);
       break;
     case ActionPhase::GoalTimeout:
       result->error_code = Action::Result::GOAL_TOLERANCE_VIOLATED;
-      result->error_string = "Goal tolerance timeout";
+      result->error_string = "Goal tolerance timeout, controlled stop completed";
       goal_handle_->abort(result);
       break;
     case ActionPhase::Canceled:
@@ -457,6 +474,21 @@ void OSCController::publish_action_status( const NativeDiagnosticSample * sample
       goal_handle_->abort(result);
       break;
 
+    case ActionPhase::SingularityStop:
+      result->error_code = -100;
+      result->error_string = "Predictive singularity stop completed";
+      goal_handle_->abort(result);
+      break;
+    case ActionPhase::EmergencyStopped:
+      result->error_code = -100;
+      result->error_string = "Emergency braking completed, controller locked";
+      goal_handle_->abort(result);
+      break;
+    case ActionPhase::EmergencyFailed:
+      result->error_code = -100;
+      result->error_string = "Emergency braking failed to settle, controller locked";
+      goal_handle_->abort(result);
+      break;
     default:
       result->error_code = Action::Result::INVALID_GOAL;
       result->error_string = "Controller execution fault";
@@ -518,6 +550,7 @@ void OSCController::init_diagnostics()
 // 非实时诊断发布
 void OSCController::publish_diagnostics()
 {
+  report_protection_state();
   NativeDiagnosticSample sample;
   NativeDiagnosticSample latest;
   bool received = false;
@@ -752,6 +785,15 @@ OSCController::on_activate(
   const rclcpp_lifecycle::State &)
 {
   active_ = false;
+  // 保护锁定后不允许通过普通激活流程恢复OSC
+  if (
+    protection_state_.load() != ProtectionState::Normal
+  ) {
+    RCLCPP_ERROR(
+      get_node()->get_logger(),
+      "Controller protection locked");
+    return CallbackReturn::ERROR;
+  }
   // 上一任务必须已经完成结果回收
   if (action_phase_.load() != ActionPhase::Idle
   ) {
@@ -822,6 +864,8 @@ OSCController::on_activate(
   }
   // 新一次激活重新计算周期间隔
   has_last_update_ = false;
+  // 新一次激活重新判断连续零周期
+  last_period_was_zero_ = false;
   // 允许正常控制诊断心跳
   diagnostic_active_.store(true);
   RCLCPP_INFO(
@@ -850,27 +894,273 @@ OSCController::on_deactivate( const rclcpp_lifecycle::State &)
     : CallbackReturn::ERROR;
 }
 
+// 无法可靠执行制动时的最终故障处理
+OSCController::ReturnType
+OSCController::hard_fault(ProtectionReason reason)
+{
+  protection_reason_.store(reason);
+  protection_state_.store( ProtectionState::Fault);
+  // 禁止正常力矩心跳
+  diagnostic_active_.store(false);
+  // 禁止任务接管并结束当前任务
+  disable_action(ActionPhase::Fault);
+  active_ = false;
+  // 仅用于当前Gazebo实验
+  clear_commands();
+  return ReturnType::ERROR;
+}
+
+// 进入独立关节空间应急制动
+void OSCController::enter_emergency( const rclcpp::Time & time, ProtectionReason reason)
+{
+  if (
+    protection_state_.load() != ProtectionState::Normal
+  ) {
+    return;
+  }
+  emergency_start_time_ = time.seconds();
+  emergency_anchor_.reset();
+  emergency_low_speed_since_.reset();
+  stop_sampler_.reset();
+  braking_predictor_.reset();
+  protection_reason_.store(reason);
+  protection_state_.store( ProtectionState::EmergencyBraking);
+  // 关闭新任务接管权限
+  // Emergency是中间状态，不是Action终止状态
+  disable_action(ActionPhase::Emergency);
+}
+
+// 独立关节空间应急控制周期
+OSCController::ReturnType
+OSCController::emergency_control_step(
+  const rclcpp::Time & time,
+  double dt,
+  double wall_gap_ms,
+  const Clock::time_point & update_begin,
+  const Vector3 & q,
+  const Vector3 & dq)
+{
+  const double now = time.seconds();
+  const double elapsed = now - emergency_start_time_;
+  if (
+    !std::isfinite(elapsed) || elapsed < 0.0
+  ) {
+    return hard_fault();
+  }
+  // 1. 计算独立关节空间制动力矩
+  const auto core_begin = Clock::now();
+  const auto result = emergency_brake_.calculate(q, dq);
+  const auto core_end = Clock::now();
+  if (
+    !result.valid ||
+    !result.raw.allFinite() ||
+    !result.torque.allFinite()
+  ) {
+    return hard_fault( ProtectionReason::BrakeFailure);
+  }
+  // 2. 持续写入有效的限幅制动力矩
+  if (!write_torque(result.torque)) {
+    return hard_fault();
+  }
+  const auto command_end = Clock::now();
+  ProtectionState state =  protection_state_.load();
+  // 3. 判断持续稳定条件
+  if (
+    state == ProtectionState::EmergencyBraking ||
+    state == ProtectionState::EmergencyHold
+  ) {
+
+    const bool velocity_ok = dq.cwiseAbs().maxCoeff() <= STOP_VELOCITY_TOL;
+    if (velocity_ok && result.hold_feasible) {
+      if (!emergency_anchor_) {
+        // 第一次进入低速区域
+        emergency_anchor_ = q;
+        emergency_low_speed_since_ = now;
+      }
+      // 检查持续保持期间的位置漂移
+      if (
+        (q - *emergency_anchor_)
+          .cwiseAbs().maxCoeff()
+        > STOP_POSITION_TOL
+      ) {
+        emergency_anchor_.reset();
+        emergency_low_speed_since_.reset();
+      }
+
+    } else {
+      emergency_anchor_.reset();
+      emergency_low_speed_since_.reset();
+    }
+    if (
+      state == ProtectionState::EmergencyHold
+    ) {
+      // 已经停稳后再次发生明显运动
+      if (!emergency_anchor_) {
+        state = ProtectionState::EmergencyFailed;
+      }
+
+    } else {
+
+      const bool stable =
+        emergency_low_speed_since_.has_value() &&
+        now - *emergency_low_speed_since_
+          >= EMERGENCY_HOLD_DURATION;
+
+      if (
+        stable && elapsed <= EMERGENCY_TIMEOUT
+      ) {
+        state = ProtectionState::EmergencyHold;
+      } else if (
+        elapsed >= EMERGENCY_TIMEOUT
+      ) {
+        state = ProtectionState::EmergencyFailed;
+      }
+    }
+  }
+  protection_state_.store(state);
+  // 4. 继续记录有效力矩诊断
+  NativeDiagnosticSample sample;
+  sample.command_time = command_end;
+  // 应急控制独立于Action轨迹
+  sample.goal_id = 0;
+  auto & data = sample.data;
+  data[0] = now;
+  data[1] = static_cast<double>( ++diagnostic_sequence_);
+  data[2] = static_cast<double>(state);
+  data[3] = elapsed;
+  data[4] = dt*1000.0;
+  data[5] = wall_gap_ms;
+  data[6] =
+    std::chrono::duration<double, std::milli>( core_end - core_begin ).count();
+  data[7] =
+    std::chrono::duration<double, std::milli>( command_end - update_begin ).count();
+  data[8] = static_cast<double>( diagnostic_buffer_.dropped());
+  // 应急模式不依赖任务空间奇异值
+  data[9] = -1.0;
+  data[10] = (Vector3::Constant(5.3) - result.torque.cwiseAbs()).minCoeff();
+  // 应急模式不计算OSC任务加速度残差
+  data[11] = -1.0;
+  for (int i = 0; i < 3; ++i) {
+    data[12 + i] = q(i);
+    data[15 + i] = dq(i);
+    // 应急模式不存在正常位置轨迹参考
+    data[18 + i] = q(i);
+    data[21 + i] = 0.0;
+    data[24 + i] = result.ddq_c(i);
+    data[27 + i] = result.raw(i);
+    data[30 + i] = result.torque(i);
+  }
+
+  // 正运动学仅用于诊断，不参与制动控制
+  const auto x = stop_kin_.forward_kinematics(q);
+  for (int i = 0; i < 2; ++i) {
+    data[33 + i] = x(i);
+    data[35 + i] = x(i);
+  }
+
+  // -1表示独立关节空间控制
+  data[37] = -1.0;
+  diagnostic_buffer_.push(sample);
+  // 5. 应急结果通知非实时Action管理线程
+  if (
+    state == ProtectionState::EmergencyHold
+  ) {
+
+    ActionPhase expected = ActionPhase::Emergency;
+    action_phase_.compare_exchange_strong(
+      expected,
+      ActionPhase::EmergencyStopped
+    );
+  } else if (
+    state == ProtectionState::EmergencyFailed
+  ) {
+    ActionPhase expected = ActionPhase::Emergency;
+    action_phase_.compare_exchange_strong(
+      expected,
+      ActionPhase::EmergencyFailed
+    );
+  }
+  // 即使应急停止失败，也继续尝试限幅减速
+  // 不恢复正常OSC，不自动接受新任务
+  return ReturnType::OK;
+}
+
+// 非实时线程输出保护状态变化及周期异常
+void OSCController::report_protection_state()
+{
+  // 1. 记录首次出现的零周期
+  const auto zero_count = zero_period_count_.load( std::memory_order_relaxed);
+  if (
+    !zero_period_reported_ &&
+    zero_count > 0
+  ) {
+    zero_period_reported_ = true;
+    RCLCPP_WARN(
+      get_node()->get_logger(),
+      "Zero control period detected: "
+      "trajectory time frozen, "
+      "control calculation continued. "
+      "Total=%llu",
+      static_cast<unsigned long long>( zero_count)
+    );
+  }
+
+  // 2. 检查保护状态是否发生变化
+  const auto state = protection_state_.load();
+  if (state == last_reported_protection_) {
+    return;
+  }
+  last_reported_protection_ = state;
+  const char * name = "UNKNOWN";
+  switch (state) {
+    case ProtectionState::Normal:
+      name = "NORMAL";
+      break;
+    case ProtectionState::EmergencyBraking:
+      name = "EMERGENCY_BRAKING";
+      break;
+    case ProtectionState::EmergencyHold:
+      name = "EMERGENCY_HOLD";
+      break;
+    case ProtectionState::EmergencyFailed:
+      name = "EMERGENCY_FAILED";
+      break;
+    case ProtectionState::Fault:
+      name = "FAULT";
+      break;
+  }
+
+  // 3. 输出保护状态及触发原因
+  const auto reason = protection_reason_.load();
+  RCLCPP_WARN(
+    get_node()->get_logger(),
+    "Protection: %s, reason=%d",
+    name,
+    static_cast<int>(reason)
+  );
+  // 4. 周期故障时输出实际周期及累计次数
+  if (
+    state == ProtectionState::Fault &&
+    reason == ProtectionReason::InvalidPeriod
+  ) {
+
+    RCLCPP_ERROR(
+      get_node()->get_logger(),
+      "Invalid control period: %lld ns, "
+      "total zero periods=%llu",
+      static_cast<long long>( invalid_period_ns_.load()),
+      static_cast<unsigned long long>( zero_period_count_.load())
+    );
+  }
+}
 
 // 原生Action轨迹执行及诊断采集
 OSCController::ReturnType
 OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period)
 {
   const auto update_begin = Clock::now();
-  // 当前Gazebo实验的统一故障处理
-  const auto fail =
-    [this](
-      ActionPhase terminal = ActionPhase::Fault)
-      -> ReturnType
-    {
-      diagnostic_active_.store(false);
-      disable_action(terminal);
-      active_ = false;
-      clear_commands();
-      return ReturnType::ERROR;
-    };
-
   if (!active_ || !core_) {
-    return fail();
+    return hard_fault(ProtectionReason::ControllerInactive);
   }
 
   // 1. 控制周期统计
@@ -883,22 +1173,67 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
   }
   last_update_wall_ = update_begin;
   has_last_update_ = true;
+
+  // 获取控制管理器传入的实际控制周期
+  const auto period_ns = period.nanoseconds();
   const double dt = period.seconds();
-  if (!std::isfinite(dt) || dt <= 0.0) {
-    return fail();
+  // 判断当前周期是否为零
+  const bool zero_period = (period_ns == 0);
+  // 统计所有零周期，包括触发故障的零周期
+  if (zero_period) {
+    zero_period_count_.fetch_add( 1, std::memory_order_relaxed);
   }
+  // 负周期、非法周期或连续两次零周期
+  // 均触发时序故障保护
+  if (
+    !std::isfinite(dt) || period_ns < 0 ||
+    (zero_period && last_period_was_zero_)
+  ) {
+    // 保存导致故障的实际周期
+    invalid_period_ns_.store(period_ns);
+    return hard_fault( ProtectionReason::InvalidPeriod);
+  }
+  // 保存当前周期状态，供下一拍判断
+  last_period_was_zero_ = zero_period;
+  // 单次零周期允许继续执行控制
+  // 不修改dt，不提前返回
 
   // 2. 直接读取实际关节反馈
   Vector3 q, dq;
   if (!read_state(q, dq)) {
-    return fail();
+    return hard_fault(ProtectionReason::StateReadFailed);
   }
 
+  // 实际关节位置超限
+  if (q.cwiseAbs().maxCoeff() > 3.14) {
+    return hard_fault( ProtectionReason::ActualPositionLimit);}
+
+  // 实际关节速度超限
+  if (dq.cwiseAbs().maxCoeff() > 2.0) {
+    return hard_fault( ProtectionReason::ActualVelocityLimit);
+  }
+
+  // 2.1 已进入应急保护时，不再执行正常OSC
+  const auto protection = protection_state_.load();
+  if (protection == ProtectionState::Fault) {
+    return hard_fault( protection_reason_.load());
+  }
+  if (protection != ProtectionState::Normal) {
+    return emergency_control_step( time, dt, wall_gap_ms, update_begin, q, dq);
+  }
+  // 统一应急制动入口
+  const auto emergency =
+    [&](ProtectionReason reason) -> ReturnType
+    {
+      enter_emergency(time, reason);
+      return emergency_control_step( time, dt, wall_gap_ms, update_begin, q, dq );
+    };
+  // 2.2 实际关节构型奇异性检查
+  const double sigma = stop_kin_.min_sigma(q);
   if (
-    q.cwiseAbs().maxCoeff() > 3.14 ||
-    dq.cwiseAbs().maxCoeff() > 2.0
+    !std::isfinite(sigma) || sigma <= 0.005
   ) {
-    return fail();
+    return emergency( ProtectionReason::ActualSingularity);
   }
 
   // 3. 默认执行静态保持
@@ -910,6 +1245,8 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
   bool start_rejected = false;
   bool goal_reached = false;
   bool stop_reached = false;
+  // 保护逻辑产生的主动停止原因
+  std::optional<ActionPhase> protective_stop;
 
   // 4. 接管新的Action任务
   if (phase == ActionPhase::Pending) {
@@ -920,7 +1257,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
       if (
         !prepared_goal_ || goal_epoch_ != action_epoch_.load()
       ) {
-        return fail();
+        return hard_fault(ProtectionReason::GoalStateInvalid);
       }
       // 使用当前周期的真实状态检查起点
       if (
@@ -933,6 +1270,8 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
       } else {
         trajectory_elapsed_ = 0.0;
         just_started = true;
+        // 新任务重新建立100ms奇异值历史窗口
+        braking_predictor_.reset();
       }
 
     } else {
@@ -952,7 +1291,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
     )
   ) {
     if (!prepared_goal_) {
-      return fail();
+      return hard_fault(ProtectionReason::GoalStateInvalid);
     }
     const auto & task = *prepared_goal_;
     current_goal_id = goal_id_;
@@ -966,7 +1305,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
       Sampler::State reference;
       if (!task.sampler.sample(  trajectory_elapsed_, reference))
       {
-        return fail();
+        return hard_fault();
       }
 
       qd = reference.q;
@@ -986,10 +1325,24 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
           task.tolerances.path_velocity.array()
         ).any()
       ) {
-        return fail( ActionPhase::PathViolation);
+        protective_stop =  ActionPhase::PathViolation;
       }
+      // 正常运动期间的奇异性趋势预测
+      // 零周期不重复写入相同时间的历史数据
+      if (!protective_stop.has_value() && dt > 0.0) {
+        const auto prediction = braking_predictor_.update( trajectory_elapsed_, sigma);
+        if (!prediction.valid) {
+          return emergency( ProtectionReason::TrendInvalid);
+        }
+        // 预测剩余时间不足0.5s+0.02s时主动停止
+        if ( SingularityTrendPredictor<256>::should_brake( prediction, 0.5)
+        ) {
 
-    } else {
+          protective_stop = ActionPhase::SingularityStop;
+        }
+      }
+    } 
+    else {
 
       // 5.2 参考轨迹结束，进入终点保持
       qd = task.end.q;
@@ -1016,7 +1369,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
       // 只有实际状态满足容差才允许成功
       if ( trajectory_elapsed_ > T + task.tolerances.goal_time
       ) {
-        return fail( ActionPhase::GoalTimeout);
+        protective_stop = ActionPhase::GoalTimeout;
       } else if (position_ok && velocity_ok) {
         goal_reached = true;
         diagnostic_phase = 4.0;
@@ -1024,36 +1377,57 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
     }
   }
 
-  // 5.3 处理取消请求，生成自适应停止轨迹
+  // 5.3 统一处理所有正常停止请求
   if (
+    protective_stop.has_value() ||
     phase == ActionPhase::CancelRequested ||
     phase == ActionPhase::PreemptRequested
+  ) {
+    // 保护性停止优先于客户端停止请求
+    if (protective_stop.has_value()) {
+      stop_outcome_ = *protective_stop;
+    } 
+    else if (
+      phase == ActionPhase::PreemptRequested
     ) {
-    // 保存当前停止原因
-    stop_for_preempt_ = phase == ActionPhase::PreemptRequested;
-    // 必须使用当前周期的真实关节反馈
+      stop_outcome_ = ActionPhase::Preempted;
+    } 
+    else {
+      stop_outcome_ = ActionPhase::Canceled;
+    }
+    // 开始停止后不能再返回正常轨迹成功
+    goal_reached = false;
+    start_rejected = false;
+    // 从当前真实关节反馈生成停止轨迹
     const auto search_result =
       stop_search_.search( q, dq, Vector3::Zero(), STOP_SEARCH_BUDGET_MS);
-    // 搜索失败不得执行未经验证的停止轨迹
     if (!search_result.ok()) {
-      return fail(ActionPhase::StopFailed);
+      // 停止搜索失败时立即执行独立应急制动
+      return emergency( ProtectionReason::StopSearchFailed);
     }
-    // 保存已经验证过的停止轨迹
     stop_sampler_ = search_result.sampler;
     stop_elapsed_ = 0.0;
     stop_search_ms_ = search_result.search_ms;
-    // 本控制周期立即开始停止控制
-    action_phase_.store(ActionPhase::Stopping);
+    action_phase_.store( ActionPhase::Stopping);
     phase = ActionPhase::Stopping;
-  } else if (phase == ActionPhase::Stopping) {
-    // 停止轨迹时间独立于原轨迹时间
+  } else if (
+    phase == ActionPhase::Stopping
+  ) {
     stop_elapsed_ += dt;
   }
 
   // 5.4 执行停止轨迹
   if (phase == ActionPhase::Stopping) {
+
+    // 预测未来30ms内是否会进入奇异区域
+    const auto guard = stopping_guard_.predict(q, dq);
+    if (
+      !guard.valid || guard.emergency_required()
+    ) {
+      return emergency( ProtectionReason::StoppingSingularity);
+    }
     if (!stop_sampler_) {
-      return fail(ActionPhase::StopFailed);
+      return emergency(ProtectionReason::StopExecutionFailed);
     }
     current_goal_id = goal_id_;
     diagnostic_phase = 6.0;
@@ -1061,7 +1435,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
     Sampler::State reference;
     if (!stop_sampler_->sample( stop_elapsed_, reference))
     {
-      return fail(ActionPhase::StopFailed);
+      return emergency(ProtectionReason::StopExecutionFailed);
     }
     // 覆盖原来的正常轨迹参考
     qd = reference.q;
@@ -1076,7 +1450,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
       const bool velocity_ok = velocity_error.maxCoeff() <= STOP_VELOCITY_TOL;
       // 超过停止收敛时间则报告失败
       if (stop_elapsed_ > T + STOP_TIME_TOL) {
-        return fail(ActionPhase::StopFailed);
+        return emergency(ProtectionReason::StopExecutionFailed);
       }
       if (position_ok && velocity_ok) {
         stop_reached = true;
@@ -1094,7 +1468,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
     dqd.cwiseAbs().maxCoeff() > 2.0 ||
     ddqd.cwiseAbs().maxCoeff() > 1.0
   ) {
-    return fail();
+    return emergency( ProtectionReason::InvalidReference);
   }
 
   // 7. OSC核心计算
@@ -1102,12 +1476,12 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
   const auto result = core_->calculate( q, dq, qd, dqd, ddqd);
   const auto core_end = Clock::now();
   if (!result.ok()) {
-    return fail();
+    return emergency(ProtectionReason::OSCFailure);
   }
 
   // 8. 直接写入力矩接口
   if (!write_torque(result.torque)) {
-    return fail();
+    return hard_fault(ProtectionReason::TorqueWriteFailed);
   }
   const auto command_end = Clock::now();
   // 9. 保存本周期诊断
@@ -1160,11 +1534,7 @@ OSCController::update(const rclcpp::Time & time, const rclcpp::Duration & period
     q_hold_ = stop_sampler_->q_stop();
     stop_sampler_.reset();
     // 根据停止原因确定旧任务的最终状态
-    action_phase_.store(
-      stop_for_preempt_
-        ? ActionPhase::Preempted
-        : ActionPhase::Canceled
-    );
+    action_phase_.store(stop_outcome_);
   } else if (start_rejected) {
     ActionPhase expected = ActionPhase::Running;
     action_phase_.compare_exchange_strong(

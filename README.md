@@ -414,7 +414,7 @@ ros2 launch three_link_arm_moveit_config move_group_gazebo.launch.py
 
 该入口只启动 `move_group`，使用仿真时间、允许轨迹执行并发布规划场景，同时禁用 MoveIt 自动管理控制器；它不会新建控制器管理器或替你激活 JTC。执行前仍需通过独立流程确认 JTC 已为 `active`，不应再重复启动普通 `move_group.launch.py`。RViz 也不包含在这个入口中。
 
-目前仍没有统一 `demo.launch.py`，`kinematics.yaml` 为空映射，生成的控制 Xacro 使用 mock 硬件而不是 Gazebo 系统。配置内容、入口及集成边界见[MoveIt README](src/three_link_arm_moveit_config/README.md)。仓库保留三组 JTC 参考/反馈记录的元数据和已有曲线，完整录包仅本地保存，见[实验记录](jtc_records/README.md)；这些结果可用于查看记录中的跟踪情况，但本次文档更新没有重新运行 Gazebo 或验证每次规划动作的成功状态。
+目前仍没有统一 `demo.launch.py`，`arm` 规划组使用 KDL 仅位置逆解，生成的控制 Xacro 使用 mock 硬件而不是 Gazebo 系统。配置内容、入口及集成边界见[MoveIt README](src/three_link_arm_moveit_config/README.md)。仓库保留三组 JTC 参考/反馈记录的元数据和已有曲线，完整录包仅本地保存，见[实验记录](jtc_records/README.md)；这些结果可用于查看记录中的跟踪情况，但本次文档更新没有重新运行 Gazebo 或验证每次规划动作的成功状态。
 
 ### 12. 保存的 MoveIt 轨迹经 OSC 执行
 
@@ -471,7 +471,7 @@ ros2 control list_controllers
 
 ### 15. Gazebo 中的 C++ 原生 OSC 控制器
 
-`three_link_arm_controller/OSCController` 在 ros2_control 的 `update()` 中直接读取三个关节的 `position`、`velocity` 状态接口并写入 `effort` 接口。控制器管理器配置为 200 Hz，每关节力矩限值为 ±5.3 N·m。[控制器配置](src/three_link_arm_description/config/three_link_arm_controllers.yaml)中的 `osc_controller.ros__parameters.control_mode` 默认为 `A_strict`，也支持 `D_qp`。
+`three_link_arm_controller/OSCController` 在 ros2_control 的 `update()` 中直接读取三个关节的 `position`、`velocity` 状态接口并写入 `effort` 接口。控制器管理器配置为 200 Hz，每关节力矩限值为 ±5.3 N·m。[控制器配置](src/three_link_arm_description/config/three_link_arm_controllers.yaml)中的 `osc_controller.ros__parameters.control_mode` 设为 `D_qp`，也支持 `A_strict`。
 
 在已构建并加载工作空间的终端中，以下命令启动原生控制器实验环境。
 
@@ -489,6 +489,8 @@ ros2 action info /osc_controller/follow_joint_trajectory
 ```
 
 激活要求各关节距初始姿态 `[0.5, -0.8, 1.2]` 的偏差均不超过 0.05 rad，速度绝对值均不超过 0.02 rad/s，且静态保持有正力矩余量。成功后先保持实测姿态，再通过 `/osc_controller/follow_joint_trajectory` 接收轨迹。第 14 节的 MoveIt 配置指向 Python 服务 `/osc_goal_probe/follow_joint_trajectory`。
+
+原生控制器接收静止到静止的三关节轨迹。执行中最多可接收一个等待目标，当前目标受控制动结束后再交接。通过 RViz 执行时，启动 `move_group_safe_osc.launch.py` 和 `rviz_osc_executor.py`，执行代理会验证轨迹并转发控制器的反馈、取消和结果。见[原生 OSC 的规划与执行](src/three_link_arm_moveit_config/README.md#原生-c-osc-的规划与执行)。
 
 原生控制器发布 `/osc_native_debug` 和 `/osc_torque_debug`。该启动文件将监视节点的 `controller_name` 设为 `osc_controller`，便于检查插件的激活状态和力矩输出。
 

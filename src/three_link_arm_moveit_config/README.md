@@ -20,7 +20,7 @@
 | 文件 | 用途与当前状态 |
 | --- | --- |
 | [`config/three_link_arm.srdf`](config/three_link_arm.srdf) | 规划组、`home` 姿态、虚拟关节和相邻连杆碰撞排除表 |
-| [`config/kinematics.yaml`](config/kinematics.yaml) | 当前为 `{}`，没有显式配置逆运动学求解器 |
+| [`config/kinematics.yaml`](config/kinematics.yaml) | `arm` 使用 KDL，仅求位置，搜索分辨率 `0.005`，单次求解超时 `0.05 s` |
 | [`config/joint_limits.yaml`](config/joint_limits.yaml) | 三关节均启用速度和加速度限制，上限分别为 `2.0 rad/s` 和 `1.0 rad/s²` |
 | [`config/moveit_controllers.yaml`](config/moveit_controllers.yaml) | MoveItSimpleControllerManager 到 JTC 动作接口的映射 |
 | [`config/ros2_controllers.yaml`](config/ros2_controllers.yaml) | `100 Hz` 管理器、状态广播器与 position 型 JTC 配置 |
@@ -81,6 +81,17 @@ ros2 launch three_link_arm_moveit_config moveit_rviz.launch.py use_sim_time:=tru
 
 [OSC 规划入口](launch/move_group_osc.launch.py)通过[控制器映射](config/moveit_controllers_osc.yaml)将三个关节的轨迹发往 `/osc_goal_probe/follow_joint_trajectory`。执行前确认 `/osc_ready` 返回就绪、`effort_controller` 已激活，且轨迹满足[动作服务的起点和终点要求](../three_link_arm_kinematics/README.md#在线轨迹动作服务)。RViz 的 `use_sim_time` 默认值为 `false`，上面的命令将它切换到 Gazebo 时钟。
 
+## 原生 C++ OSC 的规划与执行
+
+先按[工作空间的原生控制器说明](../../README.md#15-gazebo-中的-c-原生-osc-控制器)启动 Gazebo 并激活 `osc_controller`。加载工作空间环境后，按需要选择一个 `move_group` 入口。
+
+| 操作方式 | 启动命令 | 轨迹执行路径 |
+| --- | --- | --- |
+| 命令行规划，或在 RViz 中点击 Plan 后从终端确认 | `ros2 launch three_link_arm_moveit_config move_group_cpp_osc.launch.py` | `move_group` 只负责规划，客户端验证轨迹后发送至 `/osc_controller/follow_joint_trajectory`。 |
+| 在 RViz 中点击 Execute 或 Stop | `ros2 launch three_link_arm_moveit_config move_group_safe_osc.launch.py` | 在另一终端从工作空间根目录运行 `python3 src/three_link_arm_moveit_config/tools/rviz_osc_executor.py`。MoveIt 将执行请求发往 `/osc_safe_executor/follow_joint_trajectory`，代理验证后转发至原生控制器。 |
+
+两个入口均使用仿真时间，并由外部流程管理控制器。使用 RViz 时，在另一终端运行 `ros2 launch three_link_arm_moveit_config moveit_rviz.launch.py use_sim_time:=true`。执行代理同一时间只接收一个任务，发送前检查各关节起点位置误差不超过 0.005 rad、实测速度绝对值不超过 0.01 rad/s。工具参数和显示方法见[原生控制器客户端](tools/README.md#原生控制器客户端)。
+
 ## 与 Gazebo JTC 的关系及边界
 
 本节讨论 MoveIt 动作接口驱动 JTC。另一条文件轨迹路径使用 `three_link_arm_moveit_osc.launch.py`、`moveit_osc_effort_monitor` 和 effort 控制器，不通过 JTC，也不是新注册的 MoveIt 动作控制器。两条路径应分开运行。
@@ -89,7 +100,7 @@ ros2 launch three_link_arm_moveit_config moveit_rviz.launch.py use_sim_time:=tru
 
 当前需要区分以下事项：
 
-- `kinematics.yaml` 尚未指定求解器，不能据此宣称任意末端位姿逆解可用；本模型只有三个转动关节。
+- `arm` 的 KDL 配置启用 `position_only_ik`，设置末端目标时应按三关节机械臂的可达位置规划。
 - 生成的控制 Xacro 使用 mock 后端，而描述包有单独的 Gazebo 后端。基础 URDF 现仅保留公共机械结构，本包包装 Xacro 添加自身的控制块；描述包的 mock launch 使用另一独立入口。本次展开检查确认各入口均只有一套控制配置，但不代表 Gazebo 或控制器运行已通过验证。
 - 命名姿态、mock 初值及 Gazebo 初值属于不同配置层；不要将 `[0, 0, 0]` 当作 OSC 的非奇异启动姿态。
 - 仓库保留三组 JTC 参考/反馈状态记录的元数据、曲线与一份分析摘要，完整 MCAP 仅本地保存，见[JTC 实验记录](../../jtc_records/README.md)。已有结果可用于查看对应时段的跟踪情况；重新分析需先取得完整录包，本次文档更新不代表重新运行或完成全部规划/执行验收。
